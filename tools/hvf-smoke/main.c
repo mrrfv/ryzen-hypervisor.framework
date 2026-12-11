@@ -4,18 +4,23 @@
  * It does what QEMU's HVF accelerator does, in the same order: create a VM, map memory, create a vCPU, read the VMX
  * capabilities and build the execution controls from them, set up a real-mode machine through VMCS fields and
  * registers, then run it and handle exits by reading the VMCS exit reason. On a real Intel Mac the same binary runs
- * against Apple's framework; on this Ryzen it runs through the RyzenHV shim:
+ * against Apple's framework; on a Ryzen the same binary runs unchanged through the RyzenHV kext, which stands in
+ * for AppleHV (see docs/NATIVE.md). Nothing is injected:
  *
- *     sudo env DYLD_INSERT_LIBRARIES=build/libryzenhv.dylib ./build/hvf-smoke
- *     (or: scripts/run-with-shim.sh ./build/hvf-smoke)
+ *     sudo ./build/hvf-smoke
  *
  * It checks: the VMX capability path, controls, registers, MSRs, FPU state, serial output through I/O exits, CPUID,
- * HLT, an EPT violation handled by mapping memory, hv_vcpu_interrupt from another thread, and error codes.
+ * HLT, an EPT violation handled by mapping memory, hv_vcpu_interrupt from another thread, error codes, and a read-only
+ * file mapping (a firmware image mapped with mmap(PROT_READ) and given to hv_vm_map).
+ *
+ * Built and signed by the top-level Makefile (tools target): the signature carries com.apple.security.hypervisor.
  */
 #include <Hypervisor/Hypervisor.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -151,7 +156,7 @@ int main(void)
 {
     hv_return_t r = hv_vm_create(HV_VM_DEFAULT);
     if (r != HV_SUCCESS) {
-        fprintf(stderr, "hv_vm_create failed: %#x. On a Ryzen run this through the shim (scripts/run-with-shim.sh).\n", (unsigned)r);
+        fprintf(stderr, "hv_vm_create failed: %#x. On a Ryzen, check that the RyzenHV kext is loaded and that `rhv-info hv` reports the front end registered.\n", (unsigned)r);
         return 1;
     }
     printf("hv_vm_create ok\n");
@@ -209,7 +214,7 @@ int main(void)
     wreg(v, HV_X86_DR6, 0xFFFF0FF0);
     EXPECT(rreg(v, HV_X86_CR2) == 0xc2c2000 && rreg(v, HV_X86_DR6) == 0xFFFF0FF0, "CR2 and DR6 round trip");
     uint64_t bad;
-    /* the shim refuses CR1; Apple's own framework reads it straight from its shared page and answers 0 */
+    /* Apple's own framework reads CR1 straight from its shared page and answers 0; the RyzenHV front end may answer differently */
     bad = 0xdead;
     hv_return_t cr1 = hv_vcpu_read_register(v, HV_X86_CR1, &bad);
     EXPECT(cr1 != HV_SUCCESS || bad == 0, "CR1 does not exist (an error, or 0 as Apple's framework answers)");
@@ -306,8 +311,45 @@ int main(void)
     uint64_t junk;
     EXPECT(hv_vmx_vcpu_read_vmcs(v, 0x12345, &junk) != HV_SUCCESS, "an unknown VMCS field is refused");
     {
-        hv_return_t dr = hv_vm_destroy();      /* HV_BUSY from the shim, HV_ERROR from Apple's own framework */
+        hv_return_t dr = hv_vm_destroy();      /* HV_ERROR from Apple's own framework; the RyzenHV front end's answer is not checked yet */
         EXPECT(dr == HV_BUSY || dr == HV_ERROR, "hv_vm_destroy with a live vCPU is refused (0x%x)", (unsigned)dr);
+    }
+
+    printf("stage 6: read-only file mapping, like a firmware image the Virtualization framework maps from a file\n");
+    {
+        char path[] = "/tmp/rhv-ro-map-XXXXXX";
+        int fd = mkstemp(path);
+        EXPECT(fd >= 0, "a temporary file for the mapping");
+        void *ro = MAP_FAILED;
+        if (fd >= 0) {
+            unlink(path);
+            static const size_t kRoSize = 16 * PAGE;          /* 64 KiB */
+            char page[PAGE];
+            memset(page, 0x90, sizeof(page));
+            int filled = 1;
+            for (unsigned i = 0; i < kRoSize / PAGE && filled; i++)
+                filled = write(fd, page, sizeof(page)) == (ssize_t)sizeof(page);
+            EXPECT(filled, "the file is filled");
+            if (filled)
+                ro = mmap(NULL, kRoSize, PROT_READ, MAP_PRIVATE, fd, 0);
+            EXPECT(ro != MAP_FAILED, "mmap(PROT_READ) of the file");
+            if (ro != MAP_FAILED) {
+                /* What a program asks for: read+execute, and read+write+execute (the kext then maps it without write). */
+                static const struct { hv_memory_flags_t flags; const char *name; } cases[] = {
+                    { HV_MEMORY_READ | HV_MEMORY_EXEC, "READ|EXEC" },
+                    { HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC, "READ|WRITE|EXEC" },
+                };
+                for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+                    hv_return_t mr = hv_vm_map(ro, 0xfff00000, kRoSize, cases[i].flags);
+                    EXPECT(mr == HV_SUCCESS, "read-only file mapping, %s: hv_vm_map (0x%x)", cases[i].name, (unsigned)mr);
+                    if (mr == HV_SUCCESS)
+                        EXPECT(hv_vm_unmap(0xfff00000, kRoSize) == HV_SUCCESS, "read-only file mapping, %s: hv_vm_unmap", cases[i].name);
+                }
+                munmap(ro, kRoSize);
+            }
+        }
+        if (fd >= 0)
+            close(fd);
     }
 
     EXPECT(hv_vcpu_destroy(v) == HV_SUCCESS, "hv_vcpu_destroy");

@@ -1,40 +1,32 @@
 /*
- * HvFrontend.hpp - native mode: the kext registers itself with xnu as the hypervisor provider, in the place of Apple's
- * AppleHV, so that the unmodified Hypervisor.framework talks to this kext directly (no shim, no DYLD_INSERT_LIBRARIES).
- * See docs/NATIVE.md.
+ * HvFrontend.hpp - the kext registers itself with xnu as the hypervisor provider, in the place of Apple's AppleHV, so that the
+ * unmodified Hypervisor.framework talks to this kext directly (no shim, no injected library, no patched application). See docs/NATIVE.md.
  *
- *   rhv_hv=1        register the trap tables and callbacks: clients can create VMs and vCPUs and run them
- *   rhv_hv=2        debugging only: answer success to the traps that are not implemented
- *   rhv_hv_sysctl=1 also write 1 into the variable behind kern.hv_support at boot (untested at boot, `rhv-info hv sysctl 1` works)
+ * Defaults, with no boot-args at all (installing the kext is the opt-in):
+ *   rhv_hv=0           keep the front end out: nothing is registered
+ *   rhv_tpr_shadow=0   do not offer the TPR shadow to the VMs created afterwards (the default offers it to every client)
+ *   rhv_entitlement=N  0: no entitlement check; 1: log which entitlement the calling task holds (default); 2: refuse tasks that have
+ *                      neither com.apple.security.hypervisor nor the legacy com.apple.vm.hypervisor (HV_DENIED)
  *
- * Without rhv_hv nothing here runs.
+ * Without the registration nothing here runs. Unimplemented traps are logged and answer HV_UNSUPPORTED.
  */
 #ifndef RYZENHV_HVFRONTEND_HPP
 #define RYZENHV_HVFRONTEND_HPP
 
-class com_overlorddev_RyzenHV;
+class io_github_mrrfv_RyzenHV;
 
 namespace rhv {
 namespace hv {
 
-/* Registers when boot-arg rhv_hv is given (and the sysctl with rhv_hv_sysctl=1); harmless otherwise. */
-void start(com_overlorddev_RyzenHV *service);
+/* Start-up: registers unless rhv_hv=0, then writes kern.hv_support. */
+void start(io_github_mrrfv_RyzenHV *service);
 /* Undoes everything (kext stop). */
 void stop();
 
-/* Run-time control, used by the user client (rhv-info hv ...). Mode 0 unregisters, 1 and 2 register (or just change the mode). */
-bool setMode(uint32_t mode);
-bool setSysctl(bool on);
-bool setTprShadow(bool on);      /* offer the TPR shadow to VMs created afterwards (not HyperKit's) */
+/* Run-time control, used by the user client (rhv-info hv ...). */
+bool setTprShadow(bool on);      /* offer the TPR shadow to VMs created afterwards */
 bool tprShadow();
-uint32_t mode();
-bool registered();
-bool sysctlTaken();
-
-/* Debugging of a stalled client (rhv-info hv debug / flightdump / readguest). Everything goes to the kernel log. Off by default. */
-void debugSet(uint32_t flags);
-void flightDump(uint32_t count);
-void readGuest(uint64_t va);
+bool registered();               /* true while registered as the hv_set_traps front end */
 
 } // namespace hv
 } // namespace rhv

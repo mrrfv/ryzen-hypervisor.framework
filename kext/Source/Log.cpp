@@ -23,12 +23,7 @@ RHVRing       gRing;
 IOSimpleLock *gLock;
 uint64_t      gStartTicks;
 
-#ifdef RHV_DEBUG
-volatile uint32_t gLevel = RHV_LOG_DEBUG;
-#else
 volatile uint32_t gLevel = RHV_LOG_INFO;
-#endif
-uint32_t gIoLogLevel = RHV_LOG_INFO;
 
 const char kLevelChar[] = { '-', 'E', 'W', 'I', 'D', 'T' };
 
@@ -58,7 +53,7 @@ void vwrite(uint32_t level, bool sync, const char *fmt, va_list ap)
     if (n < 0 || n >= (int)sizeof(line) - 2)
         return;
 
-    int m = vsnprintf(line + n, sizeof(line) - n - 1, fmt, ap);
+    int m = vsnprintf(line + n, sizeof(line) - (size_t)n - 1, fmt, ap);
     if (m < 0)
         m = 0;
     int len = n + m;
@@ -71,7 +66,7 @@ void vwrite(uint32_t level, bool sync, const char *fmt, va_list ap)
     ringAppend(line, (uint32_t)len);
     OSAddAtomic64(len, (volatile SInt64 *)&gStats.logBytesTotal);
 
-    if (sync || level <= gIoLogLevel)
+    if (sync || level <= RHV_LOG_INFO)
         IOLog("RyzenHV: %s", line);
 }
 
@@ -88,8 +83,6 @@ void init()
     uint32_t v = 0;
     if (PE_parse_boot_argn("rhv_loglevel", &v, sizeof(v)) && v <= RHV_LOG_TRACE)
         gLevel = v;
-    if (PE_parse_boot_argn("rhv_iolog", &v, sizeof(v)) && v <= RHV_LOG_TRACE)
-        gIoLogLevel = v;
 }
 
 void write(uint32_t level, const char *fmt, ...)
@@ -130,11 +123,6 @@ void setLevel(uint32_t level)
 {
     if (level <= RHV_LOG_TRACE)
         gLevel = level;
-}
-
-uint32_t level()
-{
-    return gLevel;
 }
 
 } // namespace log

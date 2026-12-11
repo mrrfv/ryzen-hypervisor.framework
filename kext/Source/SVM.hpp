@@ -1,7 +1,7 @@
 /*
- * SVM.hpp - AMD-V (SVM) capability probing and per-CPU enable/disable.
+ * SVM.hpp - AMD-V (SVM) capability probing and per-CPU enable/disable, and the per-CPU state the VMRUN path uses.
  *
- * Phase 0 only: no VMCB, no VMRUN yet. See docs/ROADMAP.md.
+ * See docs/ARCHITECTURE.md.
  */
 #ifndef RYZENHV_SVM_HPP
 #define RYZENHV_SVM_HPP
@@ -14,7 +14,7 @@ namespace svm {
 /*
  * Reads CPUID (and, with readMsrs, VM_CR and EFER) on every logical CPU and fills `out`.
  * Read-only. Without readMsrs the BIOS-disabled/locked flags are unknown and reported as 0:
- * that mode exists to bisect a crash (see boot-arg rhv_stage).
+ * that mode reads CPUID only.
  */
 void probe(RHVInfo *out, bool readMsrs);
 
@@ -34,6 +34,7 @@ void disableAll();
  */
 void     suspend();
 uint32_t resume();
+bool     suspended();   /* between suspend() and resume() */
 
 /*
  * Reads EFER and VM_HSAVE_PA back on every CPU and checks they hold what
@@ -78,12 +79,6 @@ uint32_t rescan();
 /* The CPUs the SVM code knows about, and how many of them can use SVM (what rescan() keeps up to date). */
 uint32_t cpuCount();
 uint32_t usableCpuCount();
-
-/*
- * Debugging only (`rhv-info hv svmlimit N`): forgets every CPU from index n up and turns SVM off on them, which puts the SVM code in the state of a kext that started
- * before those CPUs were online, so rescan() and the guard in VmRun can be tried on a machine where the cores come up in time. Returns false for a bad n.
- */
-bool debugLimit(uint32_t n);
 
 } // namespace svm
 } // namespace rhv

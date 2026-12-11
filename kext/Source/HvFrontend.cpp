@@ -11,7 +11,6 @@
 
 #include "HvFrontend.hpp"
 #include "SVM.hpp"
-#include "HvPatch.hpp"
 #include "HvMsrs.hpp"
 #include "HvSlots.hpp"
 #include "RyzenHV.hpp"
@@ -45,8 +44,9 @@ extern kern_return_t hv_set_callbacks(hv_callbacks_t callbacks);
 extern void hv_release_callbacks(void);
 extern void hv_set_task_target(void *target);
 extern void hv_set_thread_target(void *target);
-extern void *hv_get_task_target(void);
 extern void *hv_get_thread_target(void);
+/* Not in the macOS SDK headers; exported by the kernel (com.apple.kpi.unsupported). Returns nonzero when the task holds the entitlement. */
+extern bool IOTaskHasEntitlement(task_t task, const char *entitlement);   /* xnu iokit/IOKit/IOUserClient.h, exported in IOKit.exports; not in the public SDK headers */
 }
 
 namespace {
@@ -55,11 +55,8 @@ namespace {
 enum { HV_TASK_TRAP = 0, HV_THREAD_TRAP = 1 };
 constexpr unsigned kTraps = 16;                       /* the framework uses indices 0..13 */
 constexpr kern_return_t kHvUnsupported = (kern_return_t)0xfae9400f;
-constexpr kern_return_t kHvUnsupportedCode = kHvUnsupported;
 
 bool gRegistered = false;
-uint32_t gMode = 1;          /* 1: answer HV_UNSUPPORTED, 2: answer success so the client goes on and more traps show up */
-volatile SInt32 gCount[2][kTraps];
 
 const char *const kTaskNames[kTraps] = {
     "vm_create", "vm_destroy", "space_create", "space_destroy", "vm_map", "vm_unmap", "vm_protect", "vm_sync_tsc",
@@ -99,9 +96,9 @@ void logTrap(unsigned type, unsigned index, uint64_t arg, SInt32 n)
 }
 
 /* ------------------------------------------------------------------------------------------------------------------------
- * The VM and vCPU objects and the shared pages (layout: the framework's own, mirrored here). Nothing here runs a guest yet: the run traps
- * answer HV_UNSUPPORTED. What it does: gives the native framework the memory it expects, so that creating a VM and vCPUs works, the
- * register/VMCS cache protocol works, and the capabilities can be read.
+ * The VM and vCPU objects and the shared pages (layout: the framework's own, mirrored here). What it does: gives the native framework the
+ * memory it expects, so that creating a VM and vCPUs works, the register/VMCS cache protocol works, the run traps drive the SVM core, and the
+ * capabilities can be read.
  * ---------------------------------------------------------------------------------------------------------------------- */
 
 constexpr kern_return_t kHvOk = 0;
@@ -110,6 +107,7 @@ constexpr kern_return_t kHvBusy = (kern_return_t)0xfae94002;
 constexpr kern_return_t kHvBadArg = (kern_return_t)0xfae94003;
 constexpr kern_return_t kHvNoRes = (kern_return_t)0xfae94005;
 constexpr kern_return_t kHvNoDev = (kern_return_t)0xfae94006;
+constexpr kern_return_t kHvDenied = (kern_return_t)0xfae94007;   /* HV_DENIED: the caller has no hypervisor entitlement */
 
 constexpr unsigned kMaxVcpus = 64;
 constexpr uint32_t kRwSlice = 0xe18, kRoSlice = 0x6d8;           /* per-vCPU slices, fixed in the framework */
@@ -122,7 +120,7 @@ constexpr uint32_t kRwValid = 0x2f0, kRwDirty = 0x300, kRwRegs = 0xc80;   /* val
 constexpr uint32_t kRoSynced = 0xe8, kRoCapMin = 0xf1, kRoCapMax = 0x3d9, kRoCapValid = 0x6c1;   /* ro slice (the arrays are unaligned) */
 constexpr uint32_t kInfoBytes = 0x118;
 
-/* VMX capability words offered to the client (the shim's values WITHOUT the TPR shadow and NMI-window offers: the native path implements neither yet), indexed by HV_VMX_CAP_*. */
+/* VMX capability words offered to the client (the values WITHOUT the TPR shadow and NMI-window offers: the native path implements neither yet), indexed by HV_VMX_CAP_*. */
 const uint64_t kCaps[17] = {
     0x3f00000016ull, 0xf7d9fffe04006172ull, 0x10ea00000000ull, 0xd3ff000011ffull, 0x3fefff00036dffull, 0x98100000000001ull,
     0x3f00000016ull, 0xf7d9fffe04006172ull, 0xd3fb000011fbull, 0x3feffb00036dfbull, 0x40040ull, 0x20ull, 0xffffffffull, 0ull,
@@ -132,16 +130,20 @@ const uint64_t kCaps[17] = {
  * callbacks must stay registered: unregistering is refused. */
 volatile SInt32 gLiveVms = 0;
 
-/* The TPR shadow (VMX control bit 21) is offered to every VM except HyperKit's: it lets Windows change its CR8 without a VM exit, which is most of the exits of
- * a Windows boot (Parallels boots in about 19 s instead of 90, VirtualBox's Windows Setup runs at all). On by default since 0.7.3; the boot-arg
- * rhv_tpr_shadow=0 or `rhv-info hv tpr 0` turns it off for the VMs created from then on. */
+/* The TPR shadow (VMX control bit 21) is offered to every VM: it lets a Windows guest change its CR8 without a VM exit, which is most of the exits of
+ * a Windows boot. On by default; the boot-arg rhv_tpr_shadow=0 or `rhv-info hv tpr 0` turns it off for the VMs created from then on. */
 volatile int gTprShadow = 1;
+
+/* The entitlement check in tVmCreate, like AppleHV's: 0 no check, 1 log which entitlement the caller has (default), 2 refuse callers that have
+ * neither com.apple.security.hypervisor nor the legacy com.apple.vm.hypervisor. Set from the boot-arg rhv_entitlement in start(). */
+volatile uint32_t gEntPolicy = 1;
+volatile SInt32 gEntLoggedPid = -1;          /* the pid whose entitlement was logged last: one line per change of client */
 
 volatile int *gSupportPtr = nullptr;                 /* the kernel's hv_support_available once located and written */
 int gSupportSaved = 0;
 bool gSupportSet = false;
 
-com_overlorddev_RyzenHV *gSvc = nullptr;     /* for the CPU info a vCPU object needs; set by start(), lives as long as the kext */
+io_github_mrrfv_RyzenHV *gSvc = nullptr;     /* for the CPU info a vCPU object needs; set by start(), lives as long as the kext */
 
 struct HvVm;
 struct HvVcpu {
@@ -149,19 +151,17 @@ struct HvVcpu {
     uint32_t id;
     uint8_t *rw;       /* kernel address of this vCPU's rw slice */
     uint8_t *ro;
-    com_overlorddev_RyzenHVVm *cpu;   /* the vCPU object of the existing SVM core (VMX mode, joined to vm->shared) */
+    io_github_mrrfv_RyzenHVVm *cpu;   /* the vCPU object of the existing SVM core (VMX mode, joined to vm->shared) */
     RHVRunIn  in;      /* the run call's buffers live here, not on the kernel stack */
     RHVRunOut out;
     RHVFpuState fpu;
     uint8_t *msrPage;          /* this vCPU's 4 KiB page in the ro area: the managed MSR list, entries of 16 bytes {msr, value} */
     uint32_t nManaged;
-    bool     cpuidPending;     /* the last exit was a CPUID: its answer is cleaned on the way back in */
+    bool     cpuidPending;     /* the last exit was a CPUID: its answer is filtered on the way back in (cpuidFilter) */
     uint32_t cpuidLeaf;
     uint32_t cpuidSub;
     uint64_t cr2Page;          /* the CR2 word of the page as this driver last left it: a different value is the client's write (an injected #PF needs it) and is applied */
-    uint64_t tprPage;          /* the TPR word of the page as this driver last left it (every client but HyperKit: the client's write is applied when it differs) */
-    uint64_t lastCtl[3];       /* the last pin-based, processor-based and secondary controls this client wrote, for the log */
-    bool     tprLogged;
+    uint64_t tprPage;          /* the TPR word of the page as this driver last left it: the client's write is applied when it differs */
     uint8_t  managedIdx[256];  /* position in the list -> MSR cache index, 0 = a hole */
     uint64_t applied[144];     /* the last value handed to the core for each MSR cache index */
     uint8_t  appliedKnown[144];
@@ -171,61 +171,17 @@ struct HvVm {
     IOBufferMemoryDescriptor *md[3];   /* rw, ro, commpage */
     IOMemoryMap *map[3];
     uint8_t *kva[3];
-    com_overlorddev_RyzenHVVmShared *shared;   /* the nested page tables and the guest memory pinned from the client */
+    io_github_mrrfv_RyzenHVVmShared *shared;   /* the nested page tables and the guest memory pinned from the client */
     uint32_t fpStride;                         /* bytes per vCPU in the two FP-state arrays */
     uint32_t roArrOff;                         /* offset of the per-vCPU 4 KiB pages (managed MSR lists) in the ro area */
     uint64_t tscOffset;                        /* from hv_vm_sync_tsc, handed to vCPUs created later */
     bool     tscValid;
-    bool     hyperkit;                         /* the creating process is Docker's HyperKit: its CPUID answers get the AMD-only features removed */
-    bool     parallels;                        /* the creating process is Parallels' VM process: its LAPIC page (GPA 0xFEE00000) is not mapped */
     uint64_t caps[17];                         /* the VMX capability words this VM's client was shown (HV_VMX_CAP_*), also what thread trap 12 answers from */
     HvVcpu *vcpu[kMaxVcpus];
     uint32_t nVcpus;
 };
 
 inline uint32_t roundPage(uint32_t v) { return (v + 0xfffu) & ~0xfffu; }
-
-/*
- * Debugging of a stalled client (rhv-info hv debug N / flightdump / readguest). A switch at run time, off by default: when off, a run costs one load of gDbg.
- * Bit 0 records the exit of every vCPU run into a ring of the last kFlightN exits. readGuest() needs a VM that is still alive: the last client that ran with the
- * recording on is remembered in gDbgVm under gDbgLock, and vmFree takes it out under the same lock before it frees anything, so a reader never touches a VM that is going away.
- */
-struct HvVm;
-struct Flight {
-    uint64_t seq;
-    uint32_t vcpu, reason;
-    uint64_t qual, rip, rsp, rflags, rax, rcx, rdx, cr0, cr3, cr4, efer, intr;
-    uint32_t csSel;
-    uint64_t cr2, gsBase, r9, kernGsBase;
-    uint32_t csAr, ssSel, ssAr;
-    uint8_t cpl;
-    uint8_t nw;                                   /* what the client wrote before this run (see dbgNoteWrite) */
-    uint64_t wid[6], wval[6];
-};
-/* The state of each vCPU at its last recorded exit: all registers, the controls, the TSC offset (what a stalled guest may be waiting for). */
-struct VcpuSnap {
-    uint64_t seq;                                 /* 0 = never recorded */
-    HvVm *vm;
-    uint64_t gpr[16];                             /* rax rcx rdx rbx rsp rbp rsi rdi r8..r15 */
-    uint64_t rip, rflags, cr0, cr3, cr4, efer;
-    uint64_t pin, proc, sec, tscOff, activity, intrState, entryIntr;
-    uint64_t gsBase, fsBase, kernGsBase, gsMsr, idtBase, excBitmap, cr2, trBase, star, lstar, sfmask, gdtBase;
-    uint32_t csSel, reason;
-    uint8_t  have;                                /* bit n: the VMCS read for field n of the list worked (pin, proc, sec, tsc offset, activity, interruptibility, entry event) */
-    uint8_t  have2;                               /* bit 0: KERNEL_GS_BASE read, 1: GS_BASE MSR read, 2: exception bitmap read */
-};
-constexpr unsigned kFlightN = 2048;               /* a power of two */
-volatile uint32_t gDbg = 0;
-Flight gFlight[kFlightN];
-VcpuSnap gSnap[64];                                /* by vCPU id (kMaxVcpus, defined further down, is 64) */
-volatile SInt32 gFlightPos = 0;                   /* the number of exits recorded so far */
-struct PendWrites { uint8_t n; uint64_t id[6], val[6]; };
-PendWrites gPend[64];                             /* per vCPU: what the client wrote before the run in progress, handed to the flight record after it */
-uint64_t gStuckPage[64];                          /* auto-freeze (debug bit 1): the page of the last exit's RIP per vCPU, and how many exits in a row stayed in it with interrupts off */
-uint32_t gStuckCount[64];
-volatile SInt32 gFrozen = 0;
-IOLock *gDbgLock = nullptr;
-HvVm *gDbgVm = nullptr;
 
 uint32_t xsaveBytes()
 {
@@ -240,15 +196,6 @@ void vmFree(HvVm *vm)
 {
     if (!vm)
         return;
-    if (gDbgLock) {                                  /* a reader of the guest's memory is not inside while this runs */
-        IOLockLock(gDbgLock);
-        if (gDbgVm == vm)
-            gDbgVm = nullptr;
-        for (unsigned i = 0; i < 64; i++)
-            if (gSnap[i].vm == vm)
-                gSnap[i].vm = nullptr, gSnap[i].seq = 0;
-        IOLockUnlock(gDbgLock);
-    }
     if (vm->shared)
         vm->shared->release();                       /* unpins everything that is still mapped */
     for (unsigned i = 0; i < kMaxVcpus; i++) {
@@ -277,12 +224,6 @@ HvVm *vmCreate(uint64_t *info)
     if (!vm)
         return nullptr;
     OSIncrementAtomic(&gLiveVms);                    /* balanced by vmFree, which every failure path below also reaches */
-    {
-        char pname[32] = {0};
-        proc_selfname(pname, sizeof(pname));
-        vm->hyperkit = strncmp(pname, "com.docker.hyper", 16) == 0 || strncmp(pname, "hyperkit", 8) == 0;
-        vm->parallels = strncmp(pname, "prl_vm_app", 10) == 0;
-    }
     vm->lock = IOLockAlloc();
     if (!vm->lock) {
         vmFree(vm);
@@ -303,9 +244,8 @@ HvVm *vmCreate(uint64_t *info)
         vm->kva[i] = (uint8_t *)vm->md[i]->getBytesNoCopy();
         bzero(vm->kva[i], sizes[i]);
         if (i == 2) {
-            /* hv_vmx_tsc_clock (Hypervisor.framework, called by Parallels when it starts a vCPU) is a seqlock over this page: it spins
-             * until the 32-bit sequence at +0x10 is non-zero, then returns rdtsc + [+8] - [+0]. Zero in both is the host TSC itself,
-             * which is what the shim's hv_tsc_clock returned and Parallels worked with. HyperKit never calls it. */
+            /* hv_vmx_tsc_clock (Hypervisor.framework) is a seqlock over this page: it spins until the 32-bit sequence at +0x10 is
+             * non-zero, then returns rdtsc + [+8] - [+0]. Zero in both is the host TSC itself. */
             *(volatile uint32_t *)(vm->kva[2] + 0x10) = 1;
         }
         /* The ro area and the commpage are read-only for the client. */
@@ -319,7 +259,7 @@ HvVm *vmCreate(uint64_t *info)
     vm->fpStride = fpStride;
     vm->roArrOff = roOffArr;
     IOReturn err = kIOReturnSuccess;
-    vm->shared = com_overlorddev_RyzenHVVmShared::create(RHV_VMCREATE_NO_RAM, task, &err);
+    vm->shared = io_github_mrrfv_RyzenHVVmShared::create(task, &err);
     if (!vm->shared) {
         RHV_WARN("hv front end: cannot create the shared VM (0x%x)", err);
         vmFree(vm);
@@ -335,7 +275,7 @@ HvVm *vmCreate(uint64_t *info)
     uint64_t caps[17];
     for (unsigned c = 0; c < 17; c++)
         caps[c] = kCaps[c];
-    if (gTprShadow && !vm->hyperkit) {
+    if (gTprShadow) {
         caps[1] |= 1ull << (32 + 21);                /* PROCBASED and TRUE_PROCBASED: allowed-1 for "use TPR shadow" (the framework does not strip it) */
         caps[7] |= 1ull << (32 + 21);
     }
@@ -354,23 +294,45 @@ volatile SInt32 gTraceCount[2][16];
 void note(unsigned type, unsigned index, uint64_t arg)
 {
     SInt32 n = OSIncrementAtomic((volatile SInt32 *)&gTraceCount[type][index]) + 1;
-    if (n <= 24 || (n % 1000) == 0)
+    if (n <= 24)
         logTrap(type, index, arg, n);
 }
 
 kern_return_t hvFromIo(IOReturn r);
-inline kern_return_t hvFromIoEarly(IOReturn r) { return hvFromIo(r); }
+
+/* The entitlement check of tVmCreate, as AppleHV does it: the task needs com.apple.security.hypervisor or the legacy com.apple.vm.hypervisor.
+ * It logs the caller's name, pid and the entitlement it holds, once per pid (so one line per client, not per call). Returns false only when the
+ * policy is 2 (enforce) and the task has neither entitlement. */
+bool entitledToCreate()
+{
+    const char *held = nullptr;
+    if (IOTaskHasEntitlement(current_task(), "com.apple.security.hypervisor"))
+        held = "com.apple.security.hypervisor";
+    else if (IOTaskHasEntitlement(current_task(), "com.apple.vm.hypervisor"))
+        held = "com.apple.vm.hypervisor";
+    const SInt32 pid = (SInt32)proc_selfpid();
+    if (pid != gEntLoggedPid) {
+        gEntLoggedPid = pid;
+        char pn[32] = {0};
+        proc_selfname(pn, sizeof(pn));
+        RHV_INFO("hv front end: vm_create by %s (pid %d): entitlement %s (rhv_entitlement=%u)", pn, (int)pid, held ? held : "none",
+                 (unsigned)gEntPolicy);
+    }
+    return held != nullptr || gEntPolicy < 2;
+}
 
 kern_return_t tVmCreate(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 0, arg);
     if (target)
         return kHvBusy;                              /* this task has a VM already */
+    if (gEntPolicy != 0 && !entitledToCreate())
+        return kHvDenied;                            /* before anything is created */
     struct { uint64_t flags, info; } a = {0, 0};
     if (copyin((user_addr_t)arg, &a, sizeof(a)))
         return kHvError;
     if (a.flags & 0x400)
-        return kHvUnsupportedCode;                   /* the in-kernel APIC variant */
+        return kHvUnsupported;                   /* the in-kernel APIC variant */
     uint64_t info[kInfoBytes / 8];
     HvVm *vm = vmCreate(info);
     if (!vm)
@@ -380,7 +342,6 @@ kern_return_t tVmCreate(void *target, uint64_t arg)
         return kHvError;
     }
     hv_set_task_target(vm);
-    rhv::hv::patch::fixCurrentClient();              /* before the client's own CPU checks, which come after hv_vm_create */
     return kHvOk;
 }
 
@@ -395,14 +356,11 @@ kern_return_t tVmDestroy(void *target, uint64_t arg)
     IOLockUnlock(vm->lock);
     if (n)
         return kHvBusy;
-    const bool logIt = !vm->hyperkit;
     hv_set_task_target(nullptr);
     vmFree(vm);
-    if (logIt) {                                   /* the entry is in the trap log; this shows that the teardown came back (a hung exit has no such line) */
-        static volatile SInt32 doneLogged;
-        if (OSIncrementAtomic(&doneLogged) < 40)
-            RHV_INFO("hv front end: vm_destroy done (pid %d)", proc_selfpid());
-    }
+    static volatile SInt32 doneLogged;               /* the entry is in the trap log; this shows that the teardown came back (a hung exit has no such line) */
+    if (OSIncrementAtomic(&doneLogged) < 40)
+        RHV_INFO("hv front end: vm_destroy done (pid %d)", proc_selfpid());
     return kHvOk;
 }
 
@@ -432,11 +390,11 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
         RHVInfo info;
         gSvc->getInfo(&info);
         IOReturn err = kIOReturnSuccess;
-        v->cpu = com_overlorddev_RyzenHVVm::create(info, RHV_VMCREATE_VMX | RHV_VMCREATE_NO_RAM, current_task(), vm->shared, &err);
+        v->cpu = io_github_mrrfv_RyzenHVVm::create(info, RHV_VMCREATE_VMX, current_task(), vm->shared, &err);
         if (!v->cpu) {
             RHV_WARN("hv front end: cannot create the vCPU object (0x%x)", err);
             IOFree(v, sizeof(HvVcpu));
-            return hvFromIoEarly(err);
+            return hvFromIo(err);
         }
     }
     IOLockLock(vm->lock);
@@ -486,7 +444,6 @@ kern_return_t tVcpuDestroy(void *target, uint64_t arg)
     if (!v)
         return kHvNoDev;
     HvVm *vm = v->vm;
-    const bool logIt = !vm->hyperkit;
     const unsigned id = v->id;
     hv_set_thread_target(nullptr);
     IOLockLock(vm->lock);
@@ -495,11 +452,9 @@ kern_return_t tVcpuDestroy(void *target, uint64_t arg)
     IOLockUnlock(vm->lock);
     v->cpu->release();
     IOFree(v, sizeof(HvVcpu));
-    if (logIt) {
-        static volatile SInt32 doneLogged;
-        if (OSIncrementAtomic(&doneLogged) < 60)
-            RHV_INFO("hv front end: vcpu%u destroy done (pid %d)", id, proc_selfpid());
-    }
+    static volatile SInt32 doneLogged;
+    if (OSIncrementAtomic(&doneLogged) < 60)
+        RHV_INFO("hv front end: vcpu%u destroy done (pid %d)", id, proc_selfpid());
     return kHvOk;
 }
 
@@ -585,23 +540,21 @@ kern_return_t tCapWrite(void *target, uint64_t slot)
     if (slot >= kCacheSlots)
         return kHvBadArg;
     uint64_t lo = 0, hi = ~0ull, valid;
-    if (!v->vm->hyperkit) {
-        /* The control words of VMX have limits: the bits that must be 1 (allowed 0-settings, the low half of the capability word) and the bits that may be 1
-         * (allowed 1-settings, the high half), the same numbers hv_vmx_read_capability gives. VirtualBox's log shows it takes the two arrays as
-         * allowed_0 and allowed_1. Everything else (guest state, 64-bit fields) can be written freely. HyperKit keeps the answer it always got. */
-        int ci = -1;
-        switch (rhv::hv::kSlotField[slot]) {
-        case 0x4000: ci = 0; break;      /* pin-based */
-        case 0x4002: ci = 1; break;      /* processor-based */
-        case 0x401e: ci = 2; break;      /* secondary processor-based */
-        case 0x4012: ci = 3; break;      /* VM entry */
-        case 0x400c: ci = 4; break;      /* VM exit */
-        default: break;
-        }
-        if (ci >= 0) {
-            lo = v->vm->caps[ci] & 0xFFFFFFFFull;
-            hi = v->vm->caps[ci] >> 32;
-        }
+    /* The control words of VMX have limits: the bits that must be 1 (allowed 0-settings, the low half of the capability word) and the bits that may be 1
+     * (allowed 1-settings, the high half), the same numbers hv_vmx_read_capability gives. VirtualBox's log shows it takes the two arrays as
+     * allowed_0 and allowed_1. Everything else (guest state, 64-bit fields) can be written freely. */
+    int ci = -1;
+    switch (rhv::hv::kSlotField[slot]) {
+    case 0x4000: ci = 0; break;      /* pin-based */
+    case 0x4002: ci = 1; break;      /* processor-based */
+    case 0x401e: ci = 2; break;      /* secondary processor-based */
+    case 0x4012: ci = 3; break;      /* VM entry */
+    case 0x400c: ci = 4; break;      /* VM exit */
+    default: break;
+    }
+    if (ci >= 0) {
+        lo = v->vm->caps[ci] & 0xFFFFFFFFull;
+        hi = v->vm->caps[ci] >> 32;
     }
     __builtin_memcpy(v->ro + kRoCapMin + slot * 8, &lo, 8);
     __builtin_memcpy(v->ro + kRoCapMax + slot * 8, &hi, 8);
@@ -741,183 +694,23 @@ const uint32_t kRunFields[RHV_RUN_NFIELDS] = {
 #undef RHV_X
 };
 
-/* Parallels' monitor answers CPUID from the AMD host. The same post-processing the shim does (shim/hv_shim.c, cpuid_hide_hypervisor), applied to the
- * registers the monitor wrote, on the way back into the guest:
- *  - the hypervisor bit and the Hyper-V leaves are hidden: Windows then never sets up the hypercall page, which Parallels fills with the Intel
- *    VMCALL (a #UD on AMD, and a triple fault at the very start of the Windows kernel);
- *  - an Intel-style cache/core topology (leaf 4, AMD's 0x80000005/6/8 and CmpLegacy): the AMD host's own answer makes Windows see every vCPU as a
- *    package of its own, and Windows Home runs only one package, so it would start one CPU. */
-void parallelsCpuidFixup(HvVcpu *v)
+/* The answer of a CPUID exit, cleaned on the way back in, the same for every client (it runs when the last exit was a CPUID). These are features
+ * the SVM core cannot virtualize behind the VMX-shaped API, so a guest that sees them would use what the core cannot back. Not touched: the
+ * hypervisor bit and the 0x4000xxxx leaves, leaf 4 and the topology.
+ *  - leaf 7 ECX bits 3 and 4 (PKU, OSPKE). Every client: no PKU/OSPKE. macOS never enables PKRU in XCR0, so the guest cannot get it in its XSAVE
+ *    state; a Linux guest that sees PKU sets CR4.PKE anyway and then fails every signal frame (get_xsave_addr_user(PKRU) is NULL) - the Android
+ *    Emulator passes the host's leaf 7 through.
+ *  - leaf 0x80000001 ECX bits 2 (SVM), 22 (TopologyExtensions), 23 (PerfCtrExtCore), 24 (PerfCtrExtNB), 26 (DataBreakpointExtension),
+ *    27 (PerfTsc), 29 (MONITORX/MWAITX).
+ *  - leaf 0x80000008 EBX = 0: the AMD speculation-control enumeration (IBPB, IBRS, SSBD), which the core does not virtualize. */
+void cpuidFilter(HvVcpu *v)
 {
-    const uint32_t leaf = v->cpuidLeaf, sub = v->cpuidSub;
-    unsigned n = v->vm->nVcpus;
-    if (n < 1)
-        n = 1;
-    uint64_t *rax = gprWord(v, R_RAX), *rcx = gprWord(v, R_RCX), *rdx = gprWord(v, R_RDX), *rbx = gprWord(v, R_RBX);
-    if (leaf == 4) {
-        const uint32_t cores = (uint32_t)(n - 1) << 26;
-        uint32_t a = 0, b = 0, c = 0;
-        switch (sub) {
-        case 0: a = cores | (1u << 8) | (1u << 5) | 1; b = 63 | (7u << 22); c = 63; break;                                    /* L1 data    */
-        case 1: a = cores | (1u << 8) | (1u << 5) | 2; b = 63 | (7u << 22); c = 63; break;                                    /* L1 inst    */
-        case 2: a = cores | (1u << 8) | (2u << 5) | 3; b = 63 | (7u << 22); c = 1023; break;                                  /* L2 unified */
-        case 3: a = cores | ((uint32_t)(n - 1) << 14) | (1u << 8) | (3u << 5) | 3; b = 63 | (15u << 22); c = 16383; break;   /* L3         */
-        default: break;
-        }
-        *rax = a;
-        *rbx = b;
-        *rcx = c;
-        *rdx = 0;
-    } else if (leaf == 0x80000008u) {
-        if (n > 1) {                                    /* ECX[7:0] = cores per package - 1, ECX[15:12] = bits of the APIC id that name the core */
-            unsigned bits = 0;
-            while ((1u << bits) < n)
-                bits++;
-            *rcx = (*rcx & ~0xF0FFull) | ((uint64_t)bits << 12) | (n - 1);
-        }
-    } else if (leaf == 0x80000005u) {                   /* L1: 32 KiB data and instruction, 8-way, 64-byte lines */
-        *rax = 0xFF40FF40u;
-        *rbx = 0xFF40FF40u;
-        *rcx = (32u << 24) | (8u << 16) | (1u << 8) | 64;
-        *rdx = (32u << 24) | (8u << 16) | (1u << 8) | 64;
-    } else if (leaf == 0x80000006u) {                   /* L3: 4 MiB per core (Windows adds them up), 16-way */
-        *rdx = (8u << 18) | (8u << 12) | (1u << 8) | 64;
-    } else if (leaf == 0x80000001u) {
-        if (n > 1)                                      /* CmpLegacy: the logical-processor count in leaf 1 is valid */
-            *rcx |= 2;
-    } else if (leaf == 1) {
-        *rcx &= ~(1ull << 31);                          /* no hypervisor */
-    } else if (leaf >= 0x40000000u && leaf <= 0x400000FFu) {
-        *rax = 0;
-        *rbx = 0;
-        *rcx = 0;
-        *rdx = 0;
-    }
-}
-
-/* What the client changes before a run: segment registers and their bases/rights, RIP/RSP/RFLAGS and the MSRs that carry the GS state. Called only with the recording on. */
-inline void dbgNoteWrite(unsigned vcpu, uint64_t id, uint64_t val)
-{
-    if (vcpu >= 64)
-        return;
-    PendWrites &p = gPend[vcpu];
-    if (p.n < 6) {
-        p.id[p.n] = id;
-        p.val[p.n] = val;
-        p.n++;
-    }
-}
-
-inline bool dbgTrackedField(uint32_t f)
-{
-    return (f >= 0x0800 && f <= 0x0810) || (f >= 0x4814 && f <= 0x4822) || (f >= 0x6806 && f <= 0x6812) || (f >= 0x4016 && f <= 0x401a);   /* the last three: event injection */
-}
-
-/* What a vCPU run left in v->out, into the ring (only with the recording on). */
-void dbgRecord(HvVcpu *v)
-{
-    Flight f = {};
-    f.vcpu = v->id;
-    f.rip = v->out.regs.rip;
-    f.rsp = v->out.regs.rsp;
-    f.rflags = v->out.regs.rflags;
-    f.rax = v->out.regs.rax;
-    f.rcx = v->out.regs.rcx;
-    f.rdx = v->out.regs.rdx;
-    for (unsigned i = 0; i < RHV_RUN_NFIELDS; i++) {
-        const uint64_t x = v->out.fields[i];
-        switch (kRunFields[i]) {
-        case 0x4402: f.reason = (uint32_t)(x & 0xffff); break;
-        case 0x6400: f.qual = x; break;
-        case 0x6800: f.cr0 = x; break;
-        case 0x6802: f.cr3 = x; break;
-        case 0x6804: f.cr4 = x; break;
-        case 0x2806: f.efer = x; break;
-        case 0x4824: f.intr = x; break;
-        case 0x0802: f.csSel = (uint32_t)x; break;
-        case 0xF000: f.cr2 = x; break;
-        case 0x6810: f.gsBase = x; break;
-        case 0x4816: f.csAr = (uint32_t)x; break;
-        case 0x0804: f.ssSel = (uint32_t)x; break;
-        case 0x4818: f.ssAr = (uint32_t)x; break;
-        default: break;
-        }
-    }
-    f.r9 = v->out.regs.r9;
-    f.cpl = v->cpu->debugCpl();
-    if (v->id < 64) {
-        PendWrites &pw = gPend[v->id];
-        f.nw = pw.n;
-        for (unsigned i = 0; i < pw.n; i++) {
-            f.wid[i] = pw.id[i];
-            f.wval[i] = pw.val[i];
-        }
-        pw.n = 0;
-    }
-    {
-        uint64_t kg = 0;
-        if (v->cpu->msrOp(RHV_MSR_READ, 0xC0000102, 0, &kg) == kIOReturnSuccess)
-            f.kernGsBase = kg;
-    }
-    const SInt32 pos = OSIncrementAtomic(&gFlightPos);
-    f.seq = (uint32_t)pos + 1;
-    gFlight[(uint32_t)pos & (kFlightN - 1)] = f;
-
-    if (v->id < 64) {
-        VcpuSnap n = {};
-        const RHVRegs &o = v->out.regs;
-        n.seq = f.seq;
-        n.vm = v->vm;
-        const uint64_t g[16] = {o.rax, o.rcx, o.rdx, o.rbx, o.rsp, o.rbp, o.rsi, o.rdi, o.r8, o.r9, o.r10, o.r11, o.r12, o.r13, o.r14, o.r15};
-        for (unsigned i = 0; i < 16; i++)
-            n.gpr[i] = g[i];
-        n.rip = o.rip; n.rflags = o.rflags; n.cr0 = f.cr0; n.cr3 = f.cr3; n.cr4 = f.cr4; n.efer = f.efer; n.csSel = f.csSel; n.reason = f.reason;
-        /* in this vCPU's own thread, like the read of the processor controls in tVcpuRun */
-        static const uint32_t fields[7] = {0x4000, 0x4002, 0x401e, 0x2010, 0x4826, 0x4824, 0x4016};
-        uint64_t *dst[7] = {&n.pin, &n.proc, &n.sec, &n.tscOff, &n.activity, &n.intrState, &n.entryIntr};
-        for (unsigned i = 0; i < 7; i++) {
-            uint64_t x = 0;
-            if (v->cpu->vmcsRead(fields[i], &x) == kIOReturnSuccess) {
-                *dst[i] = x;
-                n.have |= 1u << i;
-            }
-        }
-        n.cr2 = f.cr2;
-        n.gsBase = f.gsBase;
-        for (unsigned i = 0; i < RHV_RUN_NFIELDS; i++) {
-            if (kRunFields[i] == 0x680e) n.fsBase = v->out.fields[i];
-            else if (kRunFields[i] == 0x6818) n.idtBase = v->out.fields[i];
-            else if (kRunFields[i] == 0x6814) n.trBase = v->out.fields[i];
-            else if (kRunFields[i] == 0x6816) n.gdtBase = v->out.fields[i];
-        }
-        uint64_t x = 0;
-        if (v->cpu->msrOp(RHV_MSR_READ, 0xC0000102, 0, &x) == kIOReturnSuccess) { n.kernGsBase = x; n.have2 |= 1; }
-        if (v->cpu->msrOp(RHV_MSR_READ, 0xC0000101, 0, &x) == kIOReturnSuccess) { n.gsMsr = x; n.have2 |= 2; }
-        if (v->cpu->vmcsRead(0x4004, &x) == kIOReturnSuccess) { n.excBitmap = x; n.have2 |= 4; }
-        if (v->cpu->msrOp(RHV_MSR_READ, 0xC0000081, 0, &x) == kIOReturnSuccess) { n.star = x; n.have2 |= 8; }
-        if (v->cpu->msrOp(RHV_MSR_READ, 0xC0000082, 0, &x) == kIOReturnSuccess) { n.lstar = x; n.have2 |= 16; }
-        if (v->cpu->msrOp(RHV_MSR_READ, 0xC0000084, 0, &x) == kIOReturnSuccess) { n.sfmask = x; n.have2 |= 32; }
-        gSnap[v->id] = n;
-
-        /* Debug bit 1: stop recording when the guest sits in one page of kernel code with interrupts off for 24 timeslice exits (reason 1) in a row, so that the ring still holds what led to it. */
-        if (gDbg & 2) {
-            const uint64_t page = f.rip >> 12;
-            if (f.reason == 1 && (f.rip >> 47) == 0x1ffff && !(f.rflags & 0x200) && page == gStuckPage[v->id])
-                gStuckCount[v->id]++;
-            else
-                gStuckCount[v->id] = 0;
-            gStuckPage[v->id] = page;
-            if (gStuckCount[v->id] >= 24 && OSCompareAndSwap(0, 1, &gFrozen)) {
-                gDbg &= ~1u;
-                RHV_INFO("flight: frozen, vcpu%u stuck in the page of rip %llx with interrupts off (use hv flightdump)", v->id, (unsigned long long)f.rip);
-            }
-        }
-    }
-    if (gDbgLock && gDbgVm != v->vm) {
-        IOLockLock(gDbgLock);
-        gDbgVm = v->vm;
-        IOLockUnlock(gDbgLock);
-    }
+    if (v->cpuidLeaf == 7 && v->cpuidSub == 0)
+        *gprWord(v, R_RCX) &= ~((1ull << 3) | (1ull << 4));
+    else if (v->cpuidLeaf == 0x80000001u)
+        *gprWord(v, R_RCX) &= ~((1ull << 2) | (1ull << 22) | (1ull << 23) | (1ull << 24) | (1ull << 26) | (1ull << 27) | (1ull << 29));
+    else if (v->cpuidLeaf == 0x80000008u)
+        *gprWord(v, R_RBX) = 0;
 }
 
 kern_return_t tVcpuRun(void *target, uint64_t arg)
@@ -926,25 +719,11 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
-    com_overlorddev_RyzenHVVm *cpu = v->cpu;
+    io_github_mrrfv_RyzenHVVm *cpu = v->cpu;
 
     /* 1. What the client changed since the last run: registers from the page, VMCS fields from the dirty slots. */
-    /* HyperKit answers CPUID from the host's values, which on a Ryzen are AMD's; a Linux guest then trusts features HyperKit does not emulate
-     * (MWAITX in its delay loop, SVM, extended topology, AMD counters, IBPB/IBRS/SSBD enumeration). Clean the answer it just wrote. */
-    /* Every client: no PKU/OSPKE. macOS never enables PKRU in XCR0, so the guest cannot get it in its XSAVE state; a Linux guest that sees PKU
-     * sets CR4.PKE anyway and then fails every signal frame (get_xsave_addr_user(PKRU) is NULL) - the Android Emulator passes the host's leaf 7 through. */
-    if (v->cpuidPending && v->cpuidLeaf == 7 && v->cpuidSub == 0)
-        *gprWord(v, R_RCX) &= ~((1ull << 3) | (1ull << 4));
-    if (v->cpuidPending && v->vm->parallels) {
-        v->cpuidPending = false;
-        parallelsCpuidFixup(v);
-    } else if (v->cpuidPending && v->vm->hyperkit) {
-        v->cpuidPending = false;
-        if (v->cpuidLeaf == 0x80000001u)
-            *gprWord(v, R_RCX) &= ~((1ull << 2) | (1ull << 22) | (1ull << 23) | (1ull << 24) | (1ull << 26) | (1ull << 27) | (1ull << 29));
-        else if (v->cpuidLeaf == 0x80000008u)
-            *gprWord(v, R_RBX) = 0;
-    }
+    if (v->cpuidPending)
+        cpuidFilter(v);
     v->cpuidPending = false;
     RHVRegs regs;
     cpu->getRegs(&regs);
@@ -967,11 +746,6 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
         regs.rip = *slotWord(v, kSlotRip);
     if (isDirty(kSlotRflags))
         regs.rflags = *slotWord(v, kSlotRflags);
-    if (gDbg & 1) {
-        if (isDirty(kSlotRip))    dbgNoteWrite(v->id, 0xF100, regs.rip);
-        if (isDirty(kSlotRsp))    dbgNoteWrite(v->id, 0xF101, regs.rsp);
-        if (isDirty(kSlotRflags)) dbgNoteWrite(v->id, 0xF102, regs.rflags);
-    }
     unsigned rejected = 0;
     for (unsigned slot = 1; slot < kCacheSlots; slot++) {
         if (!isDirty(slot) || slot == kSlotRsp || slot == kSlotRip || slot == kSlotRflags)
@@ -979,32 +753,11 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
         uint32_t field = rhv::hv::kSlotField[slot];
         /* A field the SVM core does not model is skipped, not fatal: the framework accepts any write to a slot. */
         if (field) {
-            if ((gDbg & 1) && dbgTrackedField(field))
-                dbgNoteWrite(v->id, field, *slotWord(v, slot));
-            if (!v->vm->hyperkit && (field == 0x4000 || field == 0x4002 || field == 0x401e)) {      /* which controls does this client switch on? */
-                const unsigned which = field == 0x4000 ? 0 : field == 0x4002 ? 1 : 2;
-                const uint64_t val = *slotWord(v, slot);
-                static volatile SInt32 ctlLogged;
-                if (v->lastCtl[which] != val && OSIncrementAtomic(&ctlLogged) < 80) {
-                    char pn[32] = {0};
-                    proc_selfname(pn, sizeof(pn));
-                    RHV_INFO("hv front end: %s vcpu%u writes control %#x = %#llx (was %#llx)", pn, v->id, field, (unsigned long long)val,
-                             (unsigned long long)v->lastCtl[which]);
-                }
-                v->lastCtl[which] = val;
-            }
-            if (field == 0x4016 && v->vm->parallels && (*slotWord(v, slot) >> 31)) {        /* the monitor injects an event: what and at which TPR */
-                static volatile SInt32 injected;
-                SInt32 ni = OSIncrementAtomic(&injected) + 1;
-                if (ni <= 60 || (ni % 500) == 0)
-                    RHV_INFO("hv front end: inject %#llx (#%d) at tpr %#llx rflags %#llx", (unsigned long long)*slotWord(v, slot), (int)ni,
-                             (unsigned long long)*gprWord(v, R_TPR), (unsigned long long)regs.rflags);
-            }
             IOReturn wr = cpu->vmcsWrite(field, *slotWord(v, slot));
             if (wr != kIOReturnSuccess) {
                 rejected++;
                 static volatile SInt32 logged;
-                if (OSIncrementAtomic(&logged) < 20)    /* the shim told the client at write time; here the write is dropped, so say so */
+                if (OSIncrementAtomic(&logged) < 20)    /* this write is dropped here, so say so */
                     RHV_INFO("hv front end: VMCS write refused by the core: field %#x slot %u value %#llx (0x%x)", field, slot,
                              *slotWord(v, slot), wr);
             }
@@ -1026,8 +779,8 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
         }
         f->xcr0 = *gprWord(v, R_XCR0);
         if (flags & 0x80) {
-            /* Parallels writes XSTATE_BV=7 while XCR0 is still 1 (it enables AVX afterwards). XRSTOR with a component that XCR0 has not enabled
-             * faults, so the core refuses such an image; the shim cut those bits too. They are components still in their initial state. */
+            /* A client may write XSTATE_BV=7 while XCR0 is still 1 (it enables AVX afterwards). XRSTOR with a component that XCR0 has not enabled
+             * faults, so the core refuses such an image. They are components still in their initial state. */
             if (f->size >= 520) {
                 uint64_t bv;
                 __builtin_memcpy(&bv, f->area + 512, sizeof(bv));
@@ -1061,8 +814,6 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
             if (v->appliedKnown[idx] && v->applied[idx] == val)
                 continue;
             uint64_t unused = 0;
-            if ((gDbg & 1) && (msr == 0xC0000100 || msr == 0xC0000101 || msr == 0xC0000102 || msr == 0xC0000081 || msr == 0xC0000082 || msr == 0xC0000084))
-                dbgNoteWrite(v->id, 0x100000000ull | msr, val);
             IOReturn mr = cpu->msrOp(RHV_MSR_WRITE, msr, val, &unused);
             v->applied[idx] = val;
             v->appliedKnown[idx] = 1;
@@ -1079,10 +830,6 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
     {
         uint64_t procCtls = 0;
         const bool haveCtls = cpu->vmcsRead(0x4002, &procCtls) == kIOReturnSuccess;
-        if (haveCtls && !v->tprLogged && !v->vm->hyperkit && (procCtls & (1u << 21)) && !(procCtls & (1u << 19))) {
-            v->tprLogged = true;
-            RHV_INFO("hv front end: vcpu%u of this client uses the TPR shadow (processor controls %#llx)", v->id, (unsigned long long)procCtls);
-        }
         if (haveCtls && (procCtls & (1u << 22))) {
             const unsigned slotReason = rhv::hv::kFieldSlot[0x4402 >> 1], slotQual = rhv::hv::kFieldSlot[0x6400 >> 1];
             if (slotReason && slotReason < kCacheSlots) {
@@ -1107,10 +854,9 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
     v->in.flags = RHV_RUN_REGS;
     v->in.nWrites = 0;
     v->in.regs = regs;
-    if (!v->vm->hyperkit) {
-        /* HV_X86_TPR is the 8-bit APIC TPR (class in bits 7:4); the core's V_TPR is the 4-bit class. Parallels' monitor (and VirtualBox's NEM) decide from it
-         * whether they may inject an interrupt and answer the guest's CR8 reads from it, so a write has to reach the core and read back (the shim's
-         * read<<4, write>>4). HyperKit never needed it and keeps the raw value. */
+    {
+        /* HV_X86_TPR is the 8-bit APIC TPR (class in bits 7:4); the core's V_TPR is the 4-bit class. The client decides from it whether it may
+         * inject an interrupt and answers the guest's CR8 reads from it, so a write has to reach the core and read back (read<<4, write>>4). */
         const uint64_t tpr = *gprWord(v, R_TPR);
         if (tpr != v->tprPage) {
             cpu->vmcsWrite(0xF004, (tpr >> 4) & 0xF);
@@ -1122,13 +868,8 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
         const uint64_t cr2 = *gprWord(v, R_CR2);
         if (cr2 != v->cr2Page) {
             static volatile SInt32 cr2Logged;
-            if (OSIncrementAtomic(&cr2Logged) < 30) {
-                char pn[32] = {0};
-                proc_selfname(pn, sizeof(pn));
-                RHV_INFO("hv front end: %s vcpu%u writes CR2 = %#llx (was %#llx)", pn, v->id, (unsigned long long)cr2, (unsigned long long)v->cr2Page);
-            }
-            if (gDbg & 1)
-                dbgNoteWrite(v->id, 0xF000, cr2);
+            if (OSIncrementAtomic(&cr2Logged) < 30)
+                RHV_INFO("hv front end: vcpu%u writes CR2 = %#llx (was %#llx)", v->id, (unsigned long long)cr2, (unsigned long long)v->cr2Page);
             cpu->vmcsWrite(0xF000, cr2);
             v->cr2Page = cr2;
         }
@@ -1137,18 +878,16 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
     IOReturn rc = cpu->runEx(&v->in, &v->out);
     if (rc != kIOReturnSuccess) {
         static volatile SInt32 failed;
-        if (!v->vm->hyperkit && OSIncrementAtomic(&failed) < 30)
+        if (OSIncrementAtomic(&failed) < 30)
             RHV_INFO("hv front end: run vcpu%u failed: 0x%x (rip %#llx)", v->id, rc, (unsigned long long)regs.rip);
         return hvFromIo(rc);
     }
 
-    if (gDbg & 1)
-        dbgRecord(v);
-    if (!v->vm->hyperkit) {
-        /* What a client that is new to the native path does: the first exits, then one in 5000. Lets a stalled guest be read from rhv-info log. */
+    {
+        /* The first exits after the kext started, to show what a client does (rhv-info log). */
         static volatile SInt32 runs;
         SInt32 n = OSIncrementAtomic(&runs) + 1;
-        if (n <= 120 || (n % 5000) == 0) {
+        if (n <= 120) {
             uint64_t reason = 0, qual = 0, ilen = 0, intr = 0, cr0 = 0;
             for (unsigned i = 0; i < RHV_RUN_NFIELDS; i++) {
                 const uint64_t f = v->out.fields[i];
@@ -1219,12 +958,8 @@ kern_return_t tVcpuRun(void *target, uint64_t arg)
             *gprWord(v, R_CR2) = val;                  /* CR2 and TPR are registers in the page, not VMCS slots */
             v->cr2Page = val;
         } else if (enc == 0xF004) {
-            if (!v->vm->hyperkit) {
-                *gprWord(v, R_TPR) = (val & 0xF) << 4;
-                v->tprPage = (val & 0xF) << 4;
-            } else {
-                *gprWord(v, R_TPR) = val;
-            }
+            *gprWord(v, R_TPR) = (val & 0xF) << 4;
+            v->tprPage = (val & 0xF) << 4;
         } else if ((enc >> 1) < rhv::hv::kFieldSlotCount) {
             unsigned slot = rhv::hv::kFieldSlot[enc >> 1];
             if (slot && slot < kCacheSlots) {
@@ -1258,7 +993,7 @@ void cbNoopVolatile(void *, int) {}
 void cbNoop(void) {}
 void cbTaskDestroy(void *vm) { vmFree(static_cast<HvVm *>(vm)); }
 
-/* IOReturn of the existing VM code -> the codes the framework expects (same table as the shim). */
+/* IOReturn of the existing VM code -> the codes the framework expects. */
 kern_return_t hvFromIo(IOReturn r)
 {
     switch ((uint32_t)r) {
@@ -1276,7 +1011,7 @@ kern_return_t hvFromIo(IOReturn r)
     case 0xe00002c5: case 0xe00002d5:                                         /* ExclusiveAccess Busy */
         return kHvBusy;
     case 0xe00002c7:                                                          /* Unsupported */
-        return kHvUnsupportedCode;
+        return kHvUnsupported;
     default:
         return kHvError;
     }
@@ -1296,14 +1031,6 @@ kern_return_t mapItem(HvVm *vm, uint64_t arg, MapItem *it)
     return kHvOk;
 }
 
-/* Parallels maps one page at GPA 0xFEE00000 as the "APIC page". Intel's hardware APIC virtualization intercepts it; here it would be plain
- * guest RAM and the guest's LAPIC (timer, EOI) would do nothing. Left unmapped, the accesses fault to the client as exit 48, which its
- * monitor emulates as LAPIC MMIO (the same fix the shim has: docs/PARALLELS.md). unmap/protect of that page are answered with success. */
-inline bool apicPageSkipped(const HvVm *vm, const MapItem &it)
-{
-    return vm->parallels && it.gpa == 0xFEE00000ull && it.size == 0x1000;
-}
-
 kern_return_t tVmMap(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 4, arg);
@@ -1311,8 +1038,6 @@ kern_return_t tVmMap(void *target, uint64_t arg)
     kern_return_t k = mapItem(static_cast<HvVm *>(target), arg, &it);
     if (k)
         return k;
-    if (apicPageSkipped(static_cast<HvVm *>(target), it))
-        return kHvOk;
     return hvFromIo(static_cast<HvVm *>(target)->shared->map(current_task(), it.uva, it.gpa, it.size, (uint32_t)it.flags));
 }
 
@@ -1323,8 +1048,6 @@ kern_return_t tVmUnmap(void *target, uint64_t arg)
     kern_return_t k = mapItem(static_cast<HvVm *>(target), arg, &it);
     if (k)
         return k;
-    if (apicPageSkipped(static_cast<HvVm *>(target), it))
-        return kHvOk;
     return hvFromIo(static_cast<HvVm *>(target)->shared->unmap(it.gpa, it.size));
 }
 
@@ -1335,13 +1058,11 @@ kern_return_t tVmProtect(void *target, uint64_t arg)
     kern_return_t k = mapItem(static_cast<HvVm *>(target), arg, &it);
     if (k)
         return k;
-    if (apicPageSkipped(static_cast<HvVm *>(target), it))
-        return kHvOk;
     return hvFromIo(static_cast<HvVm *>(target)->shared->protect(it.gpa, it.size, (uint32_t)it.flags));
 }
 
 /* hv_vmx_vcpu_set_apic_address: the client tells where its virtual-APIC page is when it uses the TPR shadow. The core keeps the TPR in V_TPR and never
- * reads that page, so there is nothing to remember (the shim did the same); the argument block is not read, so a layout we do not know cannot hurt. */
+ * reads that page, so there is nothing to remember; the argument block is not read, so a layout we do not know cannot hurt. */
 kern_return_t tSetApicAddress(void *target, uint64_t arg)
 {
     note(HV_THREAD_TRAP, 9, arg);
@@ -1352,14 +1073,12 @@ template <unsigned Type, unsigned Index>
 kern_return_t stub(void *target, uint64_t arg)
 {
     (void)target;
-    SInt32 n = OSIncrementAtomic((volatile SInt32 *)&gCount[Type][Index]) + 1;
-    if (n <= 24 || (n % 1000) == 0)
-        logTrap(Type, Index, arg, n);
-    return gMode >= 2 ? KERN_SUCCESS : kHvUnsupported;
+    note(Type, Index, arg);
+    return kHvUnsupported;
 }
 
 #define S(T, I) stub<T, I>
-/* Task traps: 0 vm_create, 1 vm_destroy, 4 vm_map, 5 vm_unmap, 6 vm_protect, 7 vm_sync_tsc, 12 vcpu_create, 13 vcpu_interrupt are real; the rest is logged and answered per mode. */
+/* Task traps: 0 vm_create, 1 vm_destroy, 4 vm_map, 5 vm_unmap, 6 vm_protect, 7 vm_sync_tsc, 12 vcpu_create, 13 vcpu_interrupt are real; the rest is logged and answered HV_UNSUPPORTED. */
 const hv_trap_t kTaskTable[kTraps] = {tVmCreate, tVmDestroy, S(0, 2), S(0, 3), tVmMap, tVmUnmap, tVmProtect, tVmSyncTsc, S(0, 8), S(0, 9),
                                       S(0, 10), S(0, 11), tVcpuCreate, tVcpuInterrupt, S(0, 14), S(0, 15)};
 /* Thread traps: 0 run, 1 run_until (the deadline is not honoured yet), 2 invalidate_tlb, 3/4 managed MSRs on/off, 10 set_msr_access, 5 vcpu_destroy, 7 read slot, 11 sync special regs, 12 capability of a writable slot are real. */
@@ -1373,17 +1092,15 @@ namespace rhv {
 namespace hv {
 
 bool registered() { return gRegistered; }
-uint32_t mode() { return gRegistered ? gMode : 0; }
 
 bool setTprShadow(bool on)
 {
     gTprShadow = on ? 1 : 0;
-    RHV_SYNC("hv front end: TPR shadow is %s for the VMs created from now on (not HyperKit's)", on ? "offered" : "not offered");
+    RHV_SYNC("hv front end: TPR shadow is %s for the VMs created from now on", on ? "offered" : "not offered");
     return true;
 }
 
 bool tprShadow() { return gTprShadow != 0; }
-bool sysctlTaken() { return gSupportSet; }
 
 static bool registerTraps()
 {
@@ -1424,36 +1141,22 @@ static bool registerTraps()
     return true;
 }
 
-bool setMode(uint32_t m)
+/* Unregisters (kext stop); refused while a VM exists. */
+bool unregister()
 {
-    if (m == 0) {
-        if (gRegistered && gLiveVms > 0) {
-            RHV_WARN("hv front end: %d VM(s) exist, not unregistering (the kernel calls the callbacks without a NULL check)", (int)gLiveVms);
-            return false;
-        }
-        if (gRegistered) {
-            setSysctl(false);
-            hv_release_traps(HV_THREAD_TRAP);
-            hv_release_traps(HV_TASK_TRAP);
-            hv_release_callbacks();
-            gRegistered = false;
-            RHV_SYNC("RyzenHV hv front end: unregistered (Apple's tables are not put back)");
-        }
+    if (!gRegistered)
         return true;
+    if (gLiveVms > 0) {
+        RHV_WARN("hv front end: %d VM(s) exist, not unregistering (the kernel calls the callbacks without a NULL check)", (int)gLiveVms);
+        return false;
     }
-    if (m > 2)
-        m = 2;
-    if (!gRegistered) {
-        RHV_SYNC("RyzenHV hv front end: registering in place of AppleHV");
-        if (!registerTraps())
-            return false;
-    }
-    gMode = m;
-    RHV_INFO("hv front end: registered (mode %u: traps are logged and answered %s), kern.hv_support is untouched", gMode,
-             gMode >= 2 ? "success" : "HV_UNSUPPORTED");
+    hv_release_traps(HV_THREAD_TRAP);
+    hv_release_traps(HV_TASK_TRAP);
+    hv_release_callbacks();
+    gRegistered = false;
+    RHV_SYNC("RyzenHV hv front end: unregistered (Apple's tables are not put back)");
     return true;
 }
-
 /*
  * kern.hv_support is SYSCTL_INT(... &hv_support_available ...): an int in the kernel's data that is not exported to kexts, and its OID is permanent
  * (replacing the OID panicked the kernel, see the notes). What a kext can do is write the int. Its address is the one the kernel's own hv_get_support()
@@ -1495,7 +1198,7 @@ bool locateHvSupport(volatile int **out)
     return true;
 }
 
-bool setSysctl(bool on)
+static bool setSysctl(bool on)
 {
     if (!on) {
         if (gSupportSet && gSupportPtr) {
@@ -1537,178 +1240,30 @@ bool setSysctl(bool on)
     return true;
 }
 
-void debugSet(uint32_t flags)
-{
-    if (flags & 1) {
-        gFlightPos = 0;
-        gFrozen = 0;
-        bzero(gFlight, sizeof(gFlight));
-        bzero(gStuckCount, sizeof(gStuckCount));
-    }
-    gDbg = flags;
-    RHV_INFO("hv front end: debug flags now %#x%s%s", flags, (flags & 1) ? " (recording the exits of every vCPU run)" : "", (flags & 2) ? " (freezing when a vCPU is stuck)" : "");
-}
-
-void flightDump(uint32_t arg)
-{
-    uint32_t count = arg & 0xffff;                   /* how many, and how many of the newest to leave out (arg >> 16) */
-    const uint32_t skip = arg >> 16;
-    const uint32_t saved = gDbg;
-    gDbg = saved & ~1u;                              /* the ring stands still while it is written out */
-    uint32_t total = (uint32_t)gFlightPos;
-    if (!total) {
-        gDbg = saved;
-        RHV_INFO("flight: nothing recorded (rhv-info hv debug 1 first)");
-        return;
-    }
-    const uint32_t recorded = total;
-    total = skip < total ? total - skip : 0;
-    if (count > kFlightN)
-        count = kFlightN;
-    if (count > total)
-        count = total;
-    RHV_INFO("flight: %u exits ending %u before the newest of %u recorded, oldest first (seq reason qual rip rsp rflags rax r9 cr2 gs kgs cs sel/ar ss sel/ar cpl)", count, skip, recorded);
-    for (uint32_t i = total - count; i < total; i++) {
-        const Flight f = gFlight[i & (kFlightN - 1)];
-        if (f.seq != i + 1)
-            continue;                                /* overwritten while reading */
-        RHV_INFO("f%u r%u c%u q%llx ip %llx sp %llx fl %llx ax %llx r9 %llx cr2 %llx gs %llx kg %llx cs %x/%x ss %x/%x", (unsigned)f.seq, f.reason, f.cpl,
-                 (unsigned long long)f.qual, (unsigned long long)f.rip, (unsigned long long)f.rsp, (unsigned long long)f.rflags,
-                 (unsigned long long)f.rax, (unsigned long long)f.r9, (unsigned long long)f.cr2, (unsigned long long)f.gsBase,
-                 (unsigned long long)f.kernGsBase, f.csSel, f.csAr, f.ssSel, f.ssAr);
-        if (f.nw) {
-            char w[200];
-            int n = 0;
-            for (unsigned k = 0; k < f.nw && n < (int)sizeof(w) - 40; k++)
-                n += snprintf(w + n, sizeof(w) - n, " %llx=%llx", (unsigned long long)f.wid[k], (unsigned long long)f.wval[k]);
-            RHV_INFO("w%u:%s", (unsigned)f.seq, w);
-        }
-    }
-    RHV_INFO("flight: the last state of each vCPU (5 lines each: regs; r8-r15; gs/fs/kernel gs/idt/exception bitmap; tr/gdt/syscall msrs; cr, controls, TSC offset)");
-    for (unsigned i = 0; i < 64; i++) {
-        const VcpuSnap n = gSnap[i];
-        if (!n.seq)
-            continue;
-        RHV_INFO("v%u seq %u reason %u rip %llx rsp %llx fl %llx ax %llx cx %llx dx %llx bx %llx bp %llx si %llx di %llx", i, (unsigned)n.seq, n.reason,
-                 (unsigned long long)n.rip, (unsigned long long)n.gpr[4], (unsigned long long)n.rflags, (unsigned long long)n.gpr[0], (unsigned long long)n.gpr[1],
-                 (unsigned long long)n.gpr[2], (unsigned long long)n.gpr[3], (unsigned long long)n.gpr[5], (unsigned long long)n.gpr[6], (unsigned long long)n.gpr[7]);
-        RHV_INFO("v%u r8 %llx r9 %llx r10 %llx r11 %llx r12 %llx r13 %llx r14 %llx r15 %llx", i, (unsigned long long)n.gpr[8], (unsigned long long)n.gpr[9],
-                 (unsigned long long)n.gpr[10], (unsigned long long)n.gpr[11], (unsigned long long)n.gpr[12], (unsigned long long)n.gpr[13],
-                 (unsigned long long)n.gpr[14], (unsigned long long)n.gpr[15]);
-        RHV_INFO("v%u gs %llx fs %llx kgs %llx gsmsr %llx idt %llx exc %llx cr2 %llx ok2 %x", i, (unsigned long long)n.gsBase, (unsigned long long)n.fsBase,
-                 (unsigned long long)n.kernGsBase, (unsigned long long)n.gsMsr, (unsigned long long)n.idtBase, (unsigned long long)n.excBitmap,
-                 (unsigned long long)n.cr2, n.have2);
-        RHV_INFO("v%u tr %llx gdt %llx star %llx lstar %llx sfmask %llx", i, (unsigned long long)n.trBase, (unsigned long long)n.gdtBase,
-                 (unsigned long long)n.star, (unsigned long long)n.lstar, (unsigned long long)n.sfmask);
-        RHV_INFO("v%u cr0 %llx cr3 %llx cr4 %llx efer %llx cs %x pin %llx proc %llx sec %llx tscoff %llx act %llx intr %llx evt %llx ok %x", i,
-                 (unsigned long long)n.cr0, (unsigned long long)n.cr3, (unsigned long long)n.cr4, (unsigned long long)n.efer, n.csSel,
-                 (unsigned long long)n.pin, (unsigned long long)n.proc, (unsigned long long)n.sec, (unsigned long long)n.tscOff,
-                 (unsigned long long)n.activity, (unsigned long long)n.intrState, (unsigned long long)n.entryIntr, n.have);
-    }
-    gDbg = saved;
-}
-
-/* A 64-bit guest virtual address -> guest physical, by walking the guest's own page tables (4 levels, the registers of the last recorded exit), then 256 bytes. */
-void readGuest(uint64_t va)
-{
-    if (!gDbgLock) {
-        RHV_INFO("readguest: not available");
-        return;
-    }
-    IOLockLock(gDbgLock);
-    HvVm *vm = gDbgVm;
-    if (!vm || !vm->shared) {
-        IOLockUnlock(gDbgLock);
-        RHV_INFO("readguest: no recorded exit of a live VM (rhv-info hv debug 1, then let the guest run)");
-        return;
-    }
-    /* The most recent vCPU of that VM that is in 64-bit paged mode: another may still be in real mode. */
-    const VcpuSnap *use = nullptr;
-    for (unsigned i = 0; i < 64; i++) {
-        const VcpuSnap &n = gSnap[i];
-        if (n.seq && n.vm == vm && (n.cr0 & 0x80000000u) && (n.efer & 0x400) && (n.cr4 & 0x20) && (!use || n.seq > use->seq))
-            use = &n;
-    }
-    if (!use) {
-        IOLockUnlock(gDbgLock);
-        RHV_INFO("readguest: no vCPU of the VM is in 64-bit paged mode at its last exit");
-        return;
-    }
-    Flight last = {};
-    last.seq = use->seq;
-    last.cr0 = use->cr0;
-    last.cr3 = use->cr3;
-    last.cr4 = use->cr4;
-    last.efer = use->efer;
-    com_overlorddev_RyzenHVVmShared *sh = vm->shared;
-    uint64_t table = last.cr3 & 0x000FFFFFFFFFF000ull, pa = 0;
-    bool ok = false;
-    for (int level = 3; level >= 0; level--) {
-        const uint64_t shift = 12 + 9 * (uint64_t)level;
-        const uint64_t at = table + ((va >> shift) & 511) * 8;
-        uint64_t e = 0;
-        const IOReturn rc = sh->readPhys(at, &e, sizeof(e));
-        if (rc != kIOReturnSuccess) {
-            RHV_INFO("readguest: level %d entry at gpa %llx cannot be read (0x%x)", level, (unsigned long long)at, rc);
-            break;
-        }
-        RHV_INFO("readguest: L%d entry at %llx = %llx", level, (unsigned long long)at, (unsigned long long)e);
-        if (!(e & 1)) {
-            RHV_INFO("readguest: not present at level %d", level);
-            break;
-        }
-        if (level == 0 || ((e & 0x80) && (level == 1 || level == 2))) {
-            const uint64_t mask = (1ull << shift) - 1;
-            pa = (e & 0x000FFFFFFFFFF000ull & ~mask) | (va & mask);
-            ok = true;
-            break;
-        }
-        table = e & 0x000FFFFFFFFFF000ull;
-    }
-    if (ok) {
-        uint8_t buf[256];
-        uint64_t start = pa & ~0xFull;
-        size_t n = sizeof(buf);
-        const size_t toPage = 4096 - (size_t)(start & 0xFFF);
-        if (n > toPage)
-            n = toPage;                              /* the next page of the guest need not follow in physical memory */
-        const IOReturn rc = sh->readPhys(start, buf, n);
-        if (rc != kIOReturnSuccess) {
-            RHV_INFO("readguest: gpa %llx cannot be read (0x%x)", (unsigned long long)start, rc);
-        } else {
-            RHV_INFO("readguest: va %llx = gpa %llx, %u bytes from the 16-byte boundary below it", (unsigned long long)va, (unsigned long long)pa, (unsigned)n);
-            for (size_t i = 0; i < n; i += 16)
-                RHV_INFO("g %llx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
-                         (unsigned long long)((va & ~0xFull) + i), buf[i], buf[i+1], buf[i+2], buf[i+3], buf[i+4], buf[i+5], buf[i+6], buf[i+7],
-                         buf[i+8], buf[i+9], buf[i+10], buf[i+11], buf[i+12], buf[i+13], buf[i+14], buf[i+15]);
-        }
-    }
-    IOLockUnlock(gDbgLock);
-}
-
-void start(com_overlorddev_RyzenHV *service)
+void start(io_github_mrrfv_RyzenHV *service)
 {
     gSvc = service;
-    if (!gDbgLock)
-        gDbgLock = IOLockAlloc();
-    uint32_t v = 0;
     uint32_t tprArg = 1;
     if (PE_parse_boot_argn("rhv_tpr_shadow", &tprArg, sizeof(tprArg)))
         gTprShadow = tprArg ? 1 : 0;
-    if (!PE_parse_boot_argn("rhv_hv", &v, sizeof(v)) || v == 0)
+    uint32_t policy = 1;                             /* log only unless the boot-arg says otherwise */
+    if (PE_parse_boot_argn("rhv_entitlement", &policy, sizeof(policy)))
+        gEntPolicy = policy > 2 ? 1 : policy;
+    uint32_t reg = 1;                                /* registers by default: installing the kext is the opt-in; rhv_hv=0 keeps it out */
+    PE_parse_boot_argn("rhv_hv", &reg, sizeof(reg));
+    if (reg == 0)
         return;
-    if (!setMode(v))
+    RHV_SYNC("RyzenHV hv front end: registering in place of AppleHV");
+    if (!registerTraps())
         return;
-    uint32_t sc = 0;
-    if (PE_parse_boot_argn("rhv_hv_sysctl", &sc, sizeof(sc)) && sc)
-        setSysctl(true);
+    RHV_INFO("hv front end: registered (traps are logged, unimplemented ones answer HV_UNSUPPORTED)");
+    setSysctl(true);                                 /* kern.hv_support is set with the registration */
 }
 
 void stop()
 {
     setSysctl(false);
-    setMode(0);
-    gDbg = 0;
+    unregister();
 }
 
 } // namespace hv

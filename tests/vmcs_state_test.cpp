@@ -6,7 +6,6 @@
 #include <string.h>
 
 #include "../kext/Source/VmcsState.hpp"
-#include "../shim/rhv_fields.h"
 
 using namespace rhv::vmx;
 using namespace rhv::vmcb;
@@ -87,7 +86,62 @@ void testStateFields()
 
     /* Direct controls. */
     CHECK(f.st.write(0x2010, 0xdeadbeef00ull) == R_OK && f.vmcb.control.tscOffset == 0xdeadbeef00ull);
-    CHECK(f.st.write(0x4004, 0x20000) == R_OK && f.vmcb.control.interceptExc == 0x20000);   /* intercept #UD? bit 17 = #AC */
+    CHECK(f.st.write(0x4004, 0x20000) == R_OK && rd(f, 0x4004) == 0x20000);   /* the client's bitmap is shadow state */
+}
+
+/*
+ * The exception bitmap: the client's value reads back exactly as written; the VMCB gets it plus #UD, always, because
+ * the guest's VMCALL is #UD on AMD and the kext has to look at it first.
+ */
+void testExceptionBitmap()
+{
+    Fixture f;
+    const uint32_t UD = 1u << 6;
+
+    CHECK(f.st.write(0x4004, 0x20000) == R_OK && rd(f, 0x4004) == 0x20000);      /* bit 17 = #AC */
+    f.st.applyControls();
+    CHECK(f.vmcb.control.interceptExc == (0x20000u | UD));
+
+    /* Bit 6 set by the client: the same intercept, and it reads back with bit 6. */
+    CHECK(f.st.write(0x4004, UD) == R_OK && rd(f, 0x4004) == UD);
+    f.st.applyControls();
+    CHECK(f.vmcb.control.interceptExc == UD);
+
+    /* An empty bitmap still intercepts #UD. */
+    CHECK(f.st.write(0x4004, 0) == R_OK && rd(f, 0x4004) == 0);
+    f.st.applyControls();
+    CHECK(f.vmcb.control.interceptExc == UD);
+
+    /* 32-bit field: the high half is dropped on write and never appears in the VMCB. */
+    CHECK(f.st.write(0x4004, 0x100000000ull | 0x5) == R_OK && rd(f, 0x4004) == 0x5);
+    f.st.applyControls();
+    CHECK(f.vmcb.control.interceptExc == (0x5u | UD));
+
+    /* applyControls does not change what the client reads back. */
+    CHECK(rd(f, 0x4004) == 0x5);
+}
+
+/* A #UD exit the kext has marked as the guest's VMCALL, and one it has not (the client's #UD exit). */
+void testUdVmcallExit()
+{
+    Fixture f;
+    f.vmcb.save.rip = 0x1000;
+    f.vmcb.control.nextRip = 0x1003;
+    f.vmcb.control.exitCode = 0x46;                               /* #UD */
+
+    CHECK(f.st.recordExit(0, true));
+    CHECK(rd(f, 0x4402) == VMX_VMCALL && rd(f, 0x440c) == 3);
+    CHECK(rd(f, 0x4404) == 0 && rd(f, 0x6400) == 0);              /* no exception information for a VMCALL */
+
+    /* Unmarked: a hardware exception exit for #UD, as the client asked for it. */
+    CHECK(f.st.recordExit(0, false));
+    CHECK(rd(f, 0x4402) == VMX_EXC_NMI && rd(f, 0x4404) == ((1u << 31) | (3u << 8) | 6));
+    CHECK(!(rd(f, 0x4404) & (1u << 11)));                         /* #UD has no error code */
+
+    /* The mark only means something for #UD. */
+    f.vmcb.control.exitCode = EXIT_HLT;
+    f.vmcb.control.nextRip = 0x1001;
+    CHECK(f.st.recordExit(0, true) && rd(f, 0x4402) == VMX_HLT);
 }
 
 void testShadowAndErrors()
@@ -338,40 +392,18 @@ void testExtensionsAndMsrs()
     CHECK(rd(f, 0x4408) == 0x80000b0e && rd(f, 0x440a) == 0x14);
 }
 
-/* The shim decides up front which VMCS writes the kernel will refuse (it buffers them); it must agree with VmcsState
- * on every possible encoding. */
-void testShimFieldTable()
-{
-    Fixture f;
-    for (uint32_t enc = 0; enc < 0x10000; enc++) {
-        uint64_t v = 0;
-        Result rr = f.st.read(enc, &v);
-        Result wr = f.st.write(enc, 0);
-        int shimRead  = rhv_vmcs_read_status(enc);
-        int shimWrite = rhv_vmcs_write_status(enc, 0);
-        CHECK((rr == R_OK) == (shimRead == RHV_FIELD_OK));
-        int want = wr == R_OK ? RHV_FIELD_OK : wr == R_READ_ONLY ? RHV_FIELD_READ_ONLY : RHV_FIELD_INVALID;
-        if (want != shimWrite) {
-            printf("field %#x: kernel %d, shim %d\n", enc, want, shimWrite);
-            fails++;
-        }
-    }
-    CHECK(rhv_vmcs_write_status(0xF010, 0x0000800000000000ull) == RHV_FIELD_BAD_VALUE);     /* non-canonical DR0 */
-    CHECK(rhv_vmcs_write_status(0xF010, 0xFFFF800000000000ull) == RHV_FIELD_OK);
-    CHECK(rhv_vmcs_write_status(0xF002, 0x0000800000000000ull) == RHV_FIELD_OK);            /* DR6 is not loaded */
-}
-
 } // namespace
 
 int main()
 {
-    testShimFieldTable();
     testStateFields();
     testShadowAndErrors();
     testInterruptibility();
     testControls();
     testEventInjection();
     testRecordExit();
+    testExceptionBitmap();
+    testUdVmcallExit();
     testExtensionsAndMsrs();
     if (fails) {
         printf("vmcs_state_test: %d FAILED\n", fails);

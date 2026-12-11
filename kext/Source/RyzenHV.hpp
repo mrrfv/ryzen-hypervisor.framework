@@ -9,15 +9,14 @@
  * Root service of the kext. Matches on IOResources (see Info.plist), probes
  * SVM on start() and hands out user clients.
  *
- * Boot-args:
- *   -rhv_off          kill switch: the kext loads but does nothing
- *   rhv_enable_svm=1  turn SVM on (default is probe only)
- *   rhv_selftest=1    verify EFER/VM_HSAVE_PA on every CPU after enabling
- *   rhv_loglevel=N    see Log.hpp
- *   rhv_iolog=N       see Log.hpp
+ * Boot-args (none are needed: installing the kext is the opt-in):
+ *   -rhv_off            kill switch: the kext loads but does nothing
+ *   rhv_enable_svm=0    keep SVM off (default: SVM is enabled on every CPU when the CPUs are usable)
+ *   rhv_hv=0            do not register the hv_set_traps front end (default: register; see HvFrontend.hpp)
+ *   rhv_loglevel=N      see Log.hpp
  */
-class com_overlorddev_RyzenHV : public IOService {
-    OSDeclareDefaultStructors(com_overlorddev_RyzenHV)
+class io_github_mrrfv_RyzenHV : public IOService {
+    OSDeclareDefaultStructors(io_github_mrrfv_RyzenHV)
 
 public:
     bool start(IOService *provider) override;
@@ -37,7 +36,6 @@ private:
 
     RHVInfo     fInfo;
     IONotifier *fPMNotifier;
-    bool        fSelfTest;
 };
 
 #endif /* RYZENHV_HPP */

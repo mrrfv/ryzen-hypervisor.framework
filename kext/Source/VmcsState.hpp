@@ -77,6 +77,8 @@ enum : uint32_t {
 enum : uint32_t { CPU2_WBINVD_EXIT = 1u << 6 };
 /* VM-entry controls */
 enum : uint32_t { ENTRY_IA32E_GUEST = 1u << 9 };
+/* Exception bitmap bit for #UD (vector 6). */
+enum : uint32_t { EXC_UD_BIT = 1u << 6 };
 
 /* VMCB intercept bits that are not named in VMCB.hpp. Vector 3 = VMCB 0x00C, vector 4 = 0x010. */
 enum : uint32_t {
@@ -297,7 +299,12 @@ public:
         c.interceptVec4 = v4;
         c.interceptCr   = cr;
         c.interceptDr   = (cpu & CPU_MOV_DR_EXIT) ? 0xFFFFFFFFu : 0;
-        /* interceptExc is the exception bitmap itself (F_EXC_BITMAP maps straight onto it). */
+        /*
+         * The client's exception bitmap (shadow state) plus #UD, always: AMD has no VMCALL, the guest's VMCALL is #UD
+         * here, and the kext decides whether it is one (Vm.cpp). With bit 6 clear in the client's bitmap the kext
+         * reinjects the #UD itself, so the client never sees it.
+         */
+        c.interceptExc  = (uint32_t)get(F_EXC_BITMAP) | EXC_UD_BIT;
 
         /* The EFER.LMA bit follows the "IA-32e mode guest" entry control, like VM entry does. */
         uint64_t efer = fVmcb->save.efer | EFER_SVME;
@@ -319,17 +326,19 @@ public:
 
     /*
      * Fills the read-only exit fields after a #VMEXIT. `perm` is the NPT rights of the faulting page for NPF.
+     * `udVmcall`: for a #UD exit, the kext found VMCALL's bytes at CS:RIP (see SvmExit).
      * Returns false when the exit has no VMX equivalent (the caller injects #UD for SVM instructions).
      */
-    bool recordExit(uint32_t nptPerm)
+    bool recordExit(uint32_t nptPerm, bool udVmcall = false)
     {
-        SvmExit in;
+        SvmExit in = {};
         in.code = fVmcb->control.exitCode;
         in.info1 = fVmcb->control.exitInfo1;
         in.info2 = fVmcb->control.exitInfo2;
         in.rip = fVmcb->save.rip;
         in.nextRip = fVmcb->control.nextRip;
         in.nptPerm = nptPerm;
+        in.udVmcall = udVmcall;
 
         VmxExit out;
         bool ok = translateExit(in, &out);

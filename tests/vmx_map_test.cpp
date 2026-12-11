@@ -79,7 +79,7 @@ void testMapField()
     m = mapField(0x6816);  CHECK(m.kind == KIND_VMCB && m.vmcbOff == 0x400 + 0x060 + 8);                     /* GDTR base */
     m = mapField(0x4812);  CHECK(m.kind == KIND_VMCB && m.vmcbOff == 0x400 + 0x080 + 4);                     /* IDTR limit */
     m = mapField(0x2010);  CHECK(m.kind == KIND_VMCB && m.vmcbOff == 0x050 && m.vmcbSize == 8);              /* TSC offset */
-    m = mapField(0x4004);  CHECK(m.kind == KIND_VMCB && m.vmcbOff == 0x008 && m.vmcbSize == 4);              /* exception bitmap */
+    m = mapField(0x4004);  CHECK(m.kind == KIND_SHADOW);                                                    /* exception bitmap: shadow, see VmcsState */
     m = mapField(0x4402);  CHECK(m.kind == KIND_READONLY);             /* exit reason */
     m = mapField(0x4002);  CHECK(m.kind == KIND_SHADOW);               /* CPU_BASED controls */
 
@@ -177,7 +177,7 @@ void testExits()
     CHECK(translateExit(ex(EXIT_MSR, 0), &v) && v.reason == VMX_RDMSR);
     CHECK(translateExit(ex(EXIT_MSR, 1), &v) && v.reason == VMX_WRMSR);
 
-    /* I/O: OUT DX,AL to 0x3F8 (what rhv-guest-test does): size 1, out. */
+    /* I/O: OUT DX,AL to 0x3F8 (the serial port, as a guest's console write does): size 1, out. */
     uint64_t outb = ((uint64_t)0x3F8 << 16) | (1u << 4);
     CHECK(translateExit(ex(EXIT_IOIO, outb), &v) && v.reason == VMX_IO);
     CHECK((v.qual & 7) == 0 && !(v.qual & 8) && ((v.qual >> 16) == 0x3F8));
@@ -207,6 +207,14 @@ void testExits()
     CHECK(((v.intrInfo >> 8) & 7) == INTR_HW_EXC);
     CHECK(translateExit(ex(0x40 + 3), &v) && ((v.intrInfo >> 8) & 7) == INTR_SW_EXC);
     CHECK(translateExit(ex(0x40 + 6), &v) && !(v.intrInfo & INTR_ERRCODE));
+    /* #UD the kext marked as the guest's VMCALL (0F 01 C1): VMX reason 18 with the length in nextRip, no event. */
+    {
+        SvmExit e = ex(SVM_EXIT_EXC_UD, 0, 0, 0x1000, 0x1003);
+        e.udVmcall = true;
+        CHECK(translateExit(e, &v) && v.reason == VMX_VMCALL && v.instrLen == 3 && v.intrInfo == 0);
+        e.udVmcall = false;
+        CHECK(translateExit(e, &v) && v.reason == VMX_EXC_NMI && (v.intrInfo & 0xFF) == 6 && ((v.intrInfo >> 8) & 7) == INTR_HW_EXC);
+    }
     CHECK(translateExit(ex(0x40 + 13, 0x10), &v) && (v.intrInfo & INTR_ERRCODE) && v.intrError == 0x10);
     CHECK(translateExit(ex(EXIT_NMI), &v) && v.reason == VMX_EXC_NMI && ((v.intrInfo >> 8) & 7) == INTR_NMI && (v.intrInfo & 0xFF) == 2);
 

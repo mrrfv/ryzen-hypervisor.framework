@@ -2,12 +2,10 @@
  * Log.hpp - kernel-side logging for the kext.
  *
  * Messages go into a 64 KiB ring buffer that userland reads with
- * `rhv-info log [-f]`, and are mirrored to IOLog (system log) up to the
- * level given by boot-arg rhv_iolog (default INFO).
+ * `rhv-info log [-f]`, and are mirrored to IOLog (system log) up to INFO.
  *
  * Boot-args:
  *   rhv_loglevel=N   ring level, 0..5 (none, error, warn, info, debug, trace)
- *   rhv_iolog=N      IOLog mirror level, same scale
  *
  * Rules for call sites:
  *   - never log from a mp_rendezvous action or any interrupt-disabled context
@@ -37,7 +35,6 @@ void     assertFailed(const char *expr, const char *file, int line);
 void     read(uint64_t cursor, RHVLogChunk *out);
 
 void     setLevel(uint32_t level);
-uint32_t level();
 
 } // namespace log
 } // namespace rhv

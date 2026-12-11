@@ -1,12 +1,15 @@
 /*
- * rhv-info - talks to the loaded RyzenHV kext.
+ * rhv-info - talks to the loaded RyzenHV kext (diagnostics only; VMs are created through Hypervisor.framework).
  *
  *   rhv-info                 CPU / SVM summary (same as `info`)
  *   rhv-info info
  *   rhv-info log [-f]        dump the kernel log ring, -f keeps following it
  *   rhv-info stats           event counters
  *   rhv-info level <0-5>     set kernel log level (root)
- *   rhv-info selftest        verify SVM state on every CPU (root, needs rhv_enable_svm=1)
+ *   rhv-info selftest        verify SVM state on every CPU (root)
+ *   rhv-info hv              front-end state (also `hv status`)
+ *   rhv-info hv tpr 0|1      offer the TPR shadow to VMs created afterwards (root)
+ *   rhv-info hv rescan       turn SVM on for CPUs that came online late (root)
  */
 #include <IOKit/IOKitLib.h>
 #include <stdio.h>
@@ -135,20 +138,12 @@ static int cmd_stats(io_connect_t conn)
 
 #define P(f) printf("  %-16s: %llu\n", #f, (unsigned long long)s.f)
     puts("RyzenHV counters");
-    P(probeRuns);
-    P(enableCalls);
     P(enableCpusOk);
     P(enableFailures);
-    P(disableCalls);
     P(sleepEvents);
     P(wakeEvents);
-    P(clientOpens);
-    P(clientCalls);
     P(assertFailures);
-    P(selftestRuns);
-    P(selftestCpusOk);
     P(logBytesTotal);
-    P(logLevel);
     P(vmCreates);
     P(vmRuns);
     P(vmExits);
@@ -188,51 +183,29 @@ static int cmd_level(io_connect_t conn, const char *arg)
 static int cmd_hv(io_connect_t conn, int argc, char **argv)
 {
     uint64_t in[2] = { kRHVHvGet, 0 }, out[2] = { 0, 0 };
-    if (argc > 2 && !strcmp(argv[2], "mode") && argc > 3) {
-        in[0] = kRHVHvMode;
-        in[1] = strtoul(argv[3], NULL, 10);
-    } else if (argc > 2 && !strcmp(argv[2], "sysctl") && argc > 3) {
-        in[0] = kRHVHvSysctl;
-        in[1] = strtoul(argv[3], NULL, 10);
-    } else if (argc > 2 && !strcmp(argv[2], "tpr") && argc > 3) {
+    uint32_t outCnt = 2;
+    if (argc > 2 && !strcmp(argv[2], "tpr") && argc > 3) {
         in[0] = kRHVHvTpr;
-        in[1] = strtoul(argv[3], NULL, 10);
-    } else if (argc > 3 && !strcmp(argv[2], "svmlimit")) {
-        /* debugging: the SVM code forgets the CPUs from index N up, like a kext that started before they were online */
-        in[0] = kRHVHvSvmLimit;
         in[1] = strtoul(argv[3], NULL, 10);
     } else if (argc > 2 && !strcmp(argv[2], "rescan")) {
         in[0] = kRHVHvSvmRescan;
-    } else if (argc > 3 && !strcmp(argv[2], "debug")) {
-        /* debugging of a stalled client: bit 0 records the last exits of every vCPU, bit 1 also stops the recording when a vCPU is stuck in kernel code with interrupts off */
-        in[0] = kRHVHvDebug;
-        in[1] = strtoul(argv[3], NULL, 0);
-    } else if (argc > 2 && !strcmp(argv[2], "flightdump")) {
-        in[0] = kRHVHvFlightDump;
-        /* flightdump [N [SKIP]]: N exits, leaving out the SKIP newest */
-        in[1] = (argc > 3 ? strtoul(argv[3], NULL, 0) : 64) | (argc > 4 ? strtoul(argv[4], NULL, 0) << 16 : 0);
-    } else if (argc > 3 && !strcmp(argv[2], "readguest")) {
-        in[0] = kRHVHvReadGuest;
-        in[1] = strtoull(argv[3], NULL, 16);
     } else if (argc > 2 && strcmp(argv[2], "status")) {
-        fprintf(stderr, "usage: rhv-info hv [status | mode 0|1|2 | sysctl 0|1 | tpr 0|1 | svmlimit N | rescan | debug N | flightdump [N [SKIP]] | readguest HEXVA]\n");
+        fprintf(stderr, "usage: rhv-info hv [status | tpr 0|1 | rescan]\n");
         return 2;
     }
-    kern_return_t kr = IOConnectCallScalarMethod(conn, kRHVMethodHvControl, in, 2, out, &(uint32_t){ 2 });
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRHVMethodHvControl, in, 2, out, &outCnt);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "HvControl failed: 0x%x%s\n", kr, getuid() ? " (run with sudo)" : "");
         return 1;
     }
     if (in[0] == kRHVHvSvmRescan)
-        printf("rescan: SVM turned on for %llu more CPUs (see `rhv-info` for the totals)\n", (unsigned long long)out[1]);
-    else if (in[0] == kRHVHvDebug || in[0] == kRHVHvFlightDump || in[0] == kRHVHvReadGuest)
-        printf("done: the result is in `rhv-info log`\n");
-    else if (in[0] == kRHVHvSvmLimit)
-        printf("the SVM code now knows %llu CPUs (see `rhv-info`); a VM start or `rhv-info hv rescan` brings the others back\n", (unsigned long long)in[1]);
+        printf("rescan: SVM turned on for %llu more CPUs (see `rhv-info` for the totals)\n",
+               (unsigned long long)out[1]);
     else
-    printf("hv front end: %s, mode %llu, kern.hv_support %s, TPR shadow %s\n", (out[0] & kRHVHvStateRegistered) ? "registered" : "not registered",
-           (unsigned long long)out[1], (out[0] & kRHVHvStateSysctl) ? "replaced (shows 1)" : "untouched",
-           (out[0] & kRHVHvStateTpr) ? "offered" : "not offered");
+        printf("hv front end: %s, kern.hv_support %s, TPR shadow %s\n",
+               (out[0] & kRHVHvStateRegistered) ? "registered" : "not registered",
+               (out[0] & kRHVHvStateRegistered) ? "set to 1 by the kext" : "untouched",
+               (out[0] & kRHVHvStateTpr) ? "offered" : "not offered");
     return 0;
 }
 
@@ -247,7 +220,7 @@ static int cmd_selftest(io_connect_t conn)
     }
 
     if (out[1] == 0) {
-        puts("selftest: SVM is not active (boot with rhv_enable_svm=1)");
+        puts("selftest: SVM is not active");
         return 1;
     }
     printf("selftest: %llu of %llu CPUs ok\n", (unsigned long long)out[0],
@@ -261,7 +234,7 @@ int main(int argc, char **argv)
     const char *cmd = argc > 1 ? argv[1] : "info";
 
     if (!strcmp(cmd, "-h") || !strcmp(cmd, "--help") || !strcmp(cmd, "help")) {
-        puts("usage: rhv-info [info | log [-f] | stats | level <0-5> | selftest | hv [status | mode 0|1|2 | sysctl 0|1 | tpr 0|1]]");
+        puts("usage: rhv-info [info | log [-f] | stats | level <0-5> | selftest | hv [status | tpr 0|1 | rescan]]");
         return 0;
     }
 

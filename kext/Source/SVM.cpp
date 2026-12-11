@@ -70,7 +70,7 @@ void probeThisCpu(int cpu)
     uint32_t r[4];
 
     rhv_cpuid(0, 0, r);
-    p.vendorAmd = rhv_is_amd_vendor(r[1], r[2], r[3]);
+    p.vendorAmd = rhv_is_amd_vendor(r[1], r[2], r[3]) ? 1u : 0u;
     if (!p.vendorAmd)
         return;
 
@@ -166,25 +166,6 @@ void disableAction(void *)
     gOn[cpu] = 0;
 }
 
-/* debugLimit(): the CPUs from index arg up are forgotten, as if they had not been online when the kext started. */
-void dropAction(void *arg)
-{
-    int cpu = cpu_number();
-    if (cpu < 0 || cpu >= RHV_MAX_CPUS || (uintptr_t)cpu < (uintptr_t)arg)
-        return;
-    if (gOn[cpu]) {
-        uint64_t efer = rhv_rdmsr(RHV_MSR_EFER);
-        if (efer & RHV_EFER_SVME) {
-            rhv_wrmsr(RHV_MSR_VM_HSAVE_PA, 0);
-            rhv_wrmsr(RHV_MSR_EFER, efer & ~RHV_EFER_SVME);
-        }
-        gOn[cpu] = 0;
-        OSDecrementAtomic(&gActive);
-    }
-    gSeenCpu[cpu] = 0;
-    bzero(&gProbe[cpu], sizeof(gProbe[cpu]));
-}
-
 void verifyAction(void *)
 {
     int cpu = cpu_number();
@@ -268,7 +249,6 @@ void probe(RHVInfo *out, bool readMsrs)
     gSeen     = 0;
     gMaxIndex = 0;
     mp_rendezvous_no_intrs(probeAction, nullptr);
-    RHV_STAT_INC(probeRuns);
 
     gNCpus = (uint32_t)gMaxIndex + 1;
     if ((uint32_t)gSeen != gNCpus)
@@ -309,8 +289,6 @@ void probe(RHVInfo *out, bool readMsrs)
 
 uint32_t enableAll()
 {
-    RHV_STAT_INC(enableCalls);
-
     if (gActive) {
         RHV_WARN("enableAll: already active on %d CPUs", (int)gActive);
         return (uint32_t)gActive;
@@ -344,8 +322,6 @@ uint32_t enableAll()
 
 void disableAll()
 {
-    RHV_STAT_INC(disableCalls);
-
     if (gActive) {
         RHV_SYNC("disabling SVM on all CPUs");
         mp_rendezvous_no_intrs(disableAction, nullptr);
@@ -367,6 +343,11 @@ void suspend()
     gActive    = 0;
     bzero(gOn, sizeof(gOn));
     gSuspended = true;
+}
+
+bool suspended()
+{
+    return gSuspended;
 }
 
 uint32_t resume()
@@ -419,8 +400,6 @@ bool verifyAll(uint32_t *ok, uint32_t *total)
         }
     }
 
-    RHV_STAT_INC(selftestRuns);
-    RHV_STAT_ADD(selftestCpusOk, *ok);
     RHV_INFO("selftest: %u of %u CPUs ok", *ok, *total);
     return true;
 }
@@ -515,29 +494,6 @@ uint32_t rescan()
 
     IOLockUnlock(gRescanLock);
     return enabled;
-}
-
-bool debugLimit(uint32_t n)
-{
-    if (!gRescanLock || n < 1 || n > RHV_MAX_CPUS)
-        return false;
-
-    IOLockLock(gRescanLock);
-    RHV_SYNC("debug: forgetting the CPUs from index %u up", n);
-    mp_rendezvous_no_intrs(dropAction, (void *)(uintptr_t)n);
-    for (uint32_t i = n; i < RHV_MAX_CPUS; i++) {
-        if (gHostSave[i]) {
-            gHostSave[i]->release();
-            gHostSave[i] = nullptr;
-        }
-        gHostSavePa[i] = 0;
-    }
-    if (gNCpus > n)
-        gNCpus = n;
-    gMaxIndex = (SInt32)n - 1;
-    IOLockUnlock(gRescanLock);
-    RHV_INFO("debug: %u CPUs known, SVM on %d", gNCpus, (int)gActive);
-    return true;
 }
 
 } // namespace svm

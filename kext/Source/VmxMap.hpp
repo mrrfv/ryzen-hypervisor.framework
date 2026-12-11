@@ -150,7 +150,10 @@ static inline StateMap mapField(uint32_t enc)
 
     /* Controls that are a direct VMCB field. */
     case 0x2010: return { KIND_VMCB, RHV_CTL_OFF(tscOffset), 8 };      /* CTRL_TSC_OFFSET */
-    case 0x4004: return { KIND_VMCB, RHV_CTL_OFF(interceptExc), 4 };   /* CTRL_EXC_BITMAP: bit n = vector n on both */
+    /*
+     * CTRL_EXC_BITMAP is not a VMCB field here: the client's value is shadow state (it reads back what it wrote), and
+     * VmcsState::applyControls derives interceptExc from it, always adding #UD (see VmcsState.hpp).
+     */
 
     /* Registers the Hypervisor.framework register API has and the VMCS does not. */
     case X_CR2: return { KIND_VMCB, RHV_SAVE_OFF(cr2), 8 };
@@ -217,6 +220,9 @@ static const uint32_t INTR_VALID      = 1u << 31;
 static const uint32_t INTR_ERRCODE    = 1u << 11;
 enum IntrType : uint32_t { INTR_EXT = 0, INTR_NMI = 2, INTR_HW_EXC = 3, INTR_SW_INT = 4, INTR_SW_EXC = 6 };
 
+/* SVM exit code of #UD (exception vector 6). */
+static const uint64_t SVM_EXIT_EXC_UD = 0x40 + 6;
+
 struct SvmExit {
     uint64_t code;       /* control.exitCode */
     uint64_t info1;      /* control.exitInfo1 */
@@ -224,6 +230,11 @@ struct SvmExit {
     uint64_t rip;        /* save.rip */
     uint64_t nextRip;    /* control.nextRip, 0 when not saved */
     uint32_t nptPerm;    /* for NPF: rights the faulting page has (npt::PERM_*), 0 when unmapped */
+    /*
+     * For a #UD exit: the kext has read 0F 01 C1 at CS:RIP, the encoding of Intel's VMCALL, which AMD does not have.
+     * The exit is then reported as VMX_VMCALL with the length in nextRip (3). Set by the kext, never by the hardware.
+     */
+    bool     udVmcall;
 };
 
 struct VmxExit {
@@ -252,6 +263,12 @@ static inline bool translateExit(const SvmExit &in, VmxExit *out)
     const uint64_t code = in.code;
 
     out->instrLen = in.nextRip > in.rip ? (uint32_t)(in.nextRip - in.rip) : 0;
+
+    /* VMCALL (0F 01 C1): an exit of its own on Intel; on AMD it is #UD, which the kext recognised and marked. */
+    if (code == SVM_EXIT_EXC_UD && in.udVmcall) {
+        out->reason = VMX_VMCALL;
+        return true;
+    }
 
     /* Control register reads (0x00-0x0F) and writes (0x10-0x1F), debug registers (0x20-0x3F). */
     if (code <= 0x1F || code == 0x65) {

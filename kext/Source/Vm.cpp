@@ -6,11 +6,12 @@
 #include "Log.hpp"
 #include "SVM.hpp"
 #include "Vm.hpp"
+#include "vmm/GuestMem.hpp"
 
 #define super OSObject
 
-OSDefineMetaClassAndStructors(com_overlorddev_RyzenHVVm, OSObject)
-OSDefineMetaClassAndStructors(com_overlorddev_RyzenHVVmShared, OSObject)
+OSDefineMetaClassAndStructors(io_github_mrrfv_RyzenHVVm, OSObject)
+OSDefineMetaClassAndStructors(io_github_mrrfv_RyzenHVVmShared, OSObject)
 
 using namespace rhv;
 using namespace rhv::vmcb;
@@ -32,7 +33,6 @@ const uint64_t kTimesliceNs = 10ull * 1000 * 1000;   /* return to userland at le
 
 const uint64_t kGuestPat = 0x0007040600070406ull;   /* power-on default PAT */
 
-static_assert(RHV_GUEST_RAM_SIZE % 4096 == 0, "guest RAM must be page sized");
 static_assert((int)RHV_MEM_READ == (int)rhv::npt::PERM_R && (int)RHV_MEM_WRITE == (int)rhv::npt::PERM_W &&
                   (int)RHV_MEM_EXEC == (int)rhv::npt::PERM_X,
               "RHV_MEM_* must match the NPT permission bits");
@@ -90,7 +90,7 @@ void setSeg(Seg &s, uint16_t selector, uint64_t base, uint32_t limit, uint16_t a
 
 namespace {
 IOLock *gSharedLock;                       /* guards the registry below */
-com_overlorddev_RyzenHVVmShared *gShared[16];
+io_github_mrrfv_RyzenHVVmShared *gShared[16];
 uint64_t gNextId = 1;
 
 IOLock *sharedLock()
@@ -104,19 +104,19 @@ IOLock *sharedLock()
 }
 } // namespace
 
-com_overlorddev_RyzenHVVmShared *com_overlorddev_RyzenHVVmShared::create(uint32_t flags, task_t owner, IOReturn *err)
+io_github_mrrfv_RyzenHVVmShared *io_github_mrrfv_RyzenHVVmShared::create(task_t owner, IOReturn *err)
 {
     IOLock *reg = sharedLock();
     if (!reg) {
         *err = kIOReturnNoMemory;
         return nullptr;
     }
-    com_overlorddev_RyzenHVVmShared *sh = OSTypeAlloc(com_overlorddev_RyzenHVVmShared);
+    io_github_mrrfv_RyzenHVVmShared *sh = OSTypeAlloc(io_github_mrrfv_RyzenHVVmShared);
     if (!sh) {
         *err = kIOReturnNoMemory;
         return nullptr;
     }
-    if (!sh->init() || !sh->setup(flags, owner)) {
+    if (!sh->init() || !sh->setup(owner)) {
         sh->release();
         *err = kIOReturnNoMemory;
         return nullptr;
@@ -144,12 +144,12 @@ com_overlorddev_RyzenHVVmShared *com_overlorddev_RyzenHVVmShared::create(uint32_
     return sh;
 }
 
-com_overlorddev_RyzenHVVmShared *com_overlorddev_RyzenHVVmShared::find(uint64_t id, task_t owner)
+io_github_mrrfv_RyzenHVVmShared *io_github_mrrfv_RyzenHVVmShared::find(uint64_t id, task_t owner)
 {
     IOLock *reg = sharedLock();
     if (!reg)
         return nullptr;
-    com_overlorddev_RyzenHVVmShared *found = nullptr;
+    io_github_mrrfv_RyzenHVVmShared *found = nullptr;
     IOLockLock(reg);
     for (unsigned i = 0; i < sizeof(gShared) / sizeof(gShared[0]); i++) {
         if (gShared[i] && gShared[i]->fId == id && gShared[i]->fOwner == owner) {
@@ -162,7 +162,7 @@ com_overlorddev_RyzenHVVmShared *com_overlorddev_RyzenHVVmShared::find(uint64_t 
     return found;
 }
 
-bool com_overlorddev_RyzenHVVmShared::init()
+bool io_github_mrrfv_RyzenHVVmShared::init()
 {
     if (!OSObject::init())
         return false;
@@ -171,14 +171,13 @@ bool com_overlorddev_RyzenHVVmShared::init()
     fRw = nullptr;
     fRegLock = nullptr;
     bzero(fVcpus, sizeof(fVcpus));
-    fRam = nullptr;
     fPagesMapped = 0;
     fRw = IORWLockAlloc();
     fRegLock = IOLockAlloc();
     return fRw && fRegLock;
 }
 
-void com_overlorddev_RyzenHVVmShared::free()
+void io_github_mrrfv_RyzenHVVmShared::free()
 {
     IOLock *reg = gSharedLock;
     if (reg) {
@@ -190,10 +189,6 @@ void com_overlorddev_RyzenHVVmShared::free()
     }
     /* Unpins every buffer that is still mapped, then returns the tables. */
     fNpt.shutdown(&releaseOwner, this);
-    if (fRam) {
-        fRam->release();
-        fRam = nullptr;
-    }
     if (fRw) {
         IORWLockFree(fRw);
         fRw = nullptr;
@@ -205,31 +200,12 @@ void com_overlorddev_RyzenHVVmShared::free()
     OSObject::free();
 }
 
-bool com_overlorddev_RyzenHVVmShared::setup(uint32_t flags, task_t owner)
+bool io_github_mrrfv_RyzenHVVmShared::setup(task_t owner)
 {
     fOwner = owner;
-    if (!fNpt.init(kNptAllocator))
-        return false;
-    if (!(flags & RHV_VMCREATE_NO_RAM)) {
-        /* Not contiguous on purpose: the NPT maps it page by page. kIOMemoryKernelUserShared lets userland map it. */
-        fRam = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, RHV_GUEST_RAM_SIZE, 4096);
-        if (!fRam) {
-            RHV_ERR("VM: cannot allocate %u bytes of guest RAM", RHV_GUEST_RAM_SIZE);
-            return false;
-        }
-        bzero(fRam->getBytesNoCopy(), RHV_GUEST_RAM_SIZE);
-
-        IOReturn rc = mapDescriptorLocked(fRam, 0, RHV_GUEST_RAM_SIZE, rhv::npt::PERM_MASK);
-        if (rc != kIOReturnSuccess) {
-            RHV_ERR("VM: cannot map the built-in RAM: 0x%x", rc);
-            return false;
-        }
-    }
-    return true;
+    return fNpt.init(kNptAllocator);
 }
-
-IOReturn com_overlorddev_RyzenHVVmShared::attach(com_overlorddev_RyzenHVVm *vcpu, uint32_t *index)
+IOReturn io_github_mrrfv_RyzenHVVmShared::attach(io_github_mrrfv_RyzenHVVm *vcpu, uint32_t *index)
 {
     IOReturn rc = kIOReturnNoResources;
     IOLockLock(fRegLock);
@@ -245,7 +221,7 @@ IOReturn com_overlorddev_RyzenHVVmShared::attach(com_overlorddev_RyzenHVVm *vcpu
     return rc;
 }
 
-void com_overlorddev_RyzenHVVmShared::detach(com_overlorddev_RyzenHVVm *vcpu)
+void io_github_mrrfv_RyzenHVVmShared::detach(io_github_mrrfv_RyzenHVVm *vcpu)
 {
     IOLockLock(fRegLock);
     for (uint32_t i = 0; i < RHV_MAX_VCPUS_PER_VM; i++)
@@ -255,7 +231,7 @@ void com_overlorddev_RyzenHVVmShared::detach(com_overlorddev_RyzenHVVm *vcpu)
 }
 
 /* Sends every vCPU that is inside the guest back to userland now, so a writer of the page tables need not wait a slice. */
-void com_overlorddev_RyzenHVVmShared::kickAll()
+void io_github_mrrfv_RyzenHVVmShared::kickAll()
 {
     IOLockLock(fRegLock);
     for (uint32_t i = 0; i < RHV_MAX_VCPUS_PER_VM; i++)
@@ -265,7 +241,7 @@ void com_overlorddev_RyzenHVVmShared::kickAll()
 }
 
 /* Called for every page that stops pointing into `b`. The last one unpins and frees it. */
-void com_overlorddev_RyzenHVVmShared::dropPage(Backing *b)
+void io_github_mrrfv_RyzenHVVmShared::dropPage(Backing *b)
 {
     if (--b->live != 0)
         return;
@@ -275,9 +251,9 @@ void com_overlorddev_RyzenHVVmShared::dropPage(Backing *b)
 }
 
 /* Table::clear/shutdown callback: one call per page that is still mapped. */
-void com_overlorddev_RyzenHVVmShared::releaseOwner(void *ctx, void *owner)
+void io_github_mrrfv_RyzenHVVmShared::releaseOwner(void *ctx, void *owner)
 {
-    com_overlorddev_RyzenHVVmShared *vm = static_cast<com_overlorddev_RyzenHVVmShared *>(ctx);
+    io_github_mrrfv_RyzenHVVmShared *vm = static_cast<io_github_mrrfv_RyzenHVVmShared *>(ctx);
     vm->fPagesMapped--;
     RHV_STAT_ADD(vmPagesMapped, -1);
     dropPage(static_cast<Backing *>(owner));
@@ -303,7 +279,7 @@ static bool mdSegment(void *ctx, uint64_t offset, uint64_t *pa, uint64_t *len)
  * Wires `md` (prepare) and holds a reference on it until the last page is unmapped.
  * Caller holds the lock or is still constructing the VM.
  */
-IOReturn com_overlorddev_RyzenHVVmShared::mapDescriptorLocked(IOMemoryDescriptor *md, uint64_t gpa,
+IOReturn io_github_mrrfv_RyzenHVVmShared::mapDescriptorLocked(IOMemoryDescriptor *md, uint64_t gpa,
                                                         uint64_t size, uint32_t perm)
 {
     for (uint64_t off = 0; off < size; off += 4096) {
@@ -374,7 +350,7 @@ IOReturn com_overlorddev_RyzenHVVmShared::mapDescriptorLocked(IOMemoryDescriptor
     return rc;
 }
 
-IOReturn com_overlorddev_RyzenHVVmShared::map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size,
+IOReturn io_github_mrrfv_RyzenHVVmShared::map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size,
                                         uint32_t flags)
 {
     uint32_t perm = flags;
@@ -405,7 +381,7 @@ IOReturn com_overlorddev_RyzenHVVmShared::map(task_t task, uint64_t uva, uint64_
     return rc;
 }
 
-IOReturn com_overlorddev_RyzenHVVmShared::readPhys(uint64_t gpa, void *dst, size_t len)
+IOReturn io_github_mrrfv_RyzenHVVmShared::readPhys(uint64_t gpa, void *dst, size_t len)
 {
     uint8_t *out = (uint8_t *)dst;
     IORWLockRead(fRw);                     /* a map/unmap waits; the pages are pinned while they are mapped */
@@ -435,7 +411,7 @@ IOReturn com_overlorddev_RyzenHVVmShared::readPhys(uint64_t gpa, void *dst, size
     return rc;
 }
 
-IOReturn com_overlorddev_RyzenHVVmShared::unmap(uint64_t gpa, uint64_t size)
+IOReturn io_github_mrrfv_RyzenHVVmShared::unmap(uint64_t gpa, uint64_t size)
 {
     if (size == 0 || ((gpa | size) & 0xFFF) || gpa >= rhv::npt::kGpaLimit ||
         size > rhv::npt::kGpaLimit - gpa)
@@ -457,7 +433,7 @@ IOReturn com_overlorddev_RyzenHVVmShared::unmap(uint64_t gpa, uint64_t size)
     return kIOReturnSuccess;
 }
 
-IOReturn com_overlorddev_RyzenHVVmShared::protect(uint64_t gpa, uint64_t size, uint32_t flags)
+IOReturn io_github_mrrfv_RyzenHVVmShared::protect(uint64_t gpa, uint64_t size, uint32_t flags)
 {
     uint32_t perm = flags;
     if (!rhv::npt::normalizePerm(&perm) || size == 0 || ((gpa | size) & 0xFFF) ||
@@ -485,16 +461,16 @@ IOReturn com_overlorddev_RyzenHVVmShared::protect(uint64_t gpa, uint64_t size, u
 
 /* ---- one vCPU ---- */
 
-com_overlorddev_RyzenHVVm *com_overlorddev_RyzenHVVm::create(const RHVInfo &info, uint32_t flags, task_t owner,
-                                                             com_overlorddev_RyzenHVVmShared *shared, IOReturn *err)
+io_github_mrrfv_RyzenHVVm *io_github_mrrfv_RyzenHVVm::create(const RHVInfo &info, uint32_t flags, task_t owner,
+                                                             io_github_mrrfv_RyzenHVVmShared *shared, IOReturn *err)
 {
-    if (flags & ~(uint32_t)(RHV_VMCREATE_NO_RAM | RHV_VMCREATE_VMX)) {
+    if (flags & ~(uint32_t)RHV_VMCREATE_VMX) {
         *err = kIOReturnBadArgument;
         return nullptr;
     }
 
     if (info.nCpusSvmActive == 0 || info.nCpusSvmActive != info.nCpusSvmUsable) {
-        RHV_WARN("VmCreate: SVM is not active on all CPUs (%u of %u), boot with rhv_enable_svm=1",
+        RHV_WARN("VmCreate: SVM is not active on all CPUs (%u of %u)",
                  info.nCpusSvmActive, info.nCpusSvmUsable);
         *err = kIOReturnNotReady;
         return nullptr;
@@ -511,15 +487,15 @@ com_overlorddev_RyzenHVVm *com_overlorddev_RyzenHVVm::create(const RHVInfo &info
         return nullptr;
     }
 
-    com_overlorddev_RyzenHVVmShared *sh = shared;
+    io_github_mrrfv_RyzenHVVmShared *sh = shared;
     if (sh)
         sh->retain();
     else
-        sh = com_overlorddev_RyzenHVVmShared::create(flags, owner, err);
+        sh = io_github_mrrfv_RyzenHVVmShared::create(owner, err);
     if (!sh)
         return nullptr;
 
-    com_overlorddev_RyzenHVVm *vm = OSTypeAlloc(com_overlorddev_RyzenHVVm);
+    io_github_mrrfv_RyzenHVVm *vm = OSTypeAlloc(io_github_mrrfv_RyzenHVVm);
     if (!vm) {
         sh->release();
         *err = kIOReturnNoMemory;
@@ -549,13 +525,13 @@ com_overlorddev_RyzenHVVm *com_overlorddev_RyzenHVVm::create(const RHVInfo &info
     return vm;
 }
 
-bool com_overlorddev_RyzenHVVm::init()
+bool io_github_mrrfv_RyzenHVVm::init()
 {
     if (!super::init())
         return false;
 
     /* free() must be safe after any partial failure in setup(), so do not rely on zeroed allocations. */
-    com_overlorddev_RyzenHVVmShared *keep = fShared;       /* set by create() before init() */
+    io_github_mrrfv_RyzenHVVmShared *keep = fShared;       /* set by create() before init() */
     bzero(&fVmcb, sizeof(fVmcb));
     bzero(&fHostVmcb, sizeof(fHostVmcb));
     bzero(&fIopm, sizeof(fIopm));
@@ -575,12 +551,13 @@ bool com_overlorddev_RyzenHVVm::init()
     fRunCpu        = -1;
     fFirstRun    = true;
     fHaveNextRip = false;
+    fApicWarned  = false;
 
     fLock = IOLockAlloc();
     return fLock != nullptr;
 }
 
-void com_overlorddev_RyzenHVVm::free()
+void io_github_mrrfv_RyzenHVVm::free()
 {
     if (fShared) {
         if (fIndex != ~0u)
@@ -604,7 +581,7 @@ void com_overlorddev_RyzenHVVm::free()
     super::free();
 }
 
-bool com_overlorddev_RyzenHVVm::setup(uint32_t flags)
+bool io_github_mrrfv_RyzenHVVm::setup(uint32_t flags)
 {
     if (!physAlloc(&fVmcb, 4096) || !physAlloc(&fHostVmcb, 4096) || !physAlloc(&fIopm, 12288) ||
         !physAlloc(&fMsrpm, 8192))
@@ -641,29 +618,29 @@ bool com_overlorddev_RyzenHVVm::setup(uint32_t flags)
 
     fFirstRun = true;
     resetLocked(0, 0);
-    RHV_INFO("vCPU %u of VM %llu created: %u KiB built-in RAM, vmcb pa 0x%llx, npt root pa 0x%llx", fIndex,
-             (unsigned long long)fShared->id(), ramSize() / 1024, (unsigned long long)fVmcb.pa,
+    RHV_INFO("vCPU %u of VM %llu created: vmcb pa 0x%llx, npt root pa 0x%llx", fIndex,
+             (unsigned long long)fShared->id(), (unsigned long long)fVmcb.pa,
              (unsigned long long)fShared->npt().rootPa());
     return true;
 }
 
-IOReturn com_overlorddev_RyzenHVVm::map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size, uint32_t flags)
+IOReturn io_github_mrrfv_RyzenHVVm::map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size, uint32_t flags)
 {
     return fShared->map(task, uva, gpa, size, flags);
 }
 
-IOReturn com_overlorddev_RyzenHVVm::unmap(uint64_t gpa, uint64_t size)
+IOReturn io_github_mrrfv_RyzenHVVm::unmap(uint64_t gpa, uint64_t size)
 {
     return fShared->unmap(gpa, size);
 }
 
-IOReturn com_overlorddev_RyzenHVVm::protect(uint64_t gpa, uint64_t size, uint32_t flags)
+IOReturn io_github_mrrfv_RyzenHVVm::protect(uint64_t gpa, uint64_t size, uint32_t flags)
 {
     return fShared->protect(gpa, size, flags);
 }
 
 /* Real-mode reset state. Caller holds the lock (or is still constructing). */
-void com_overlorddev_RyzenHVVm::resetLocked(uint16_t cs, uint16_t ip)
+void io_github_mrrfv_RyzenHVVm::resetLocked(uint16_t cs, uint16_t ip)
 {
     Vmcb *v = (Vmcb *)fVmcb.va;
     bzero(v, sizeof(*v));
@@ -716,7 +693,7 @@ void com_overlorddev_RyzenHVVm::resetLocked(uint16_t cs, uint16_t ip)
     }
 }
 
-IOReturn com_overlorddev_RyzenHVVm::reset(uint16_t cs, uint16_t ip)
+IOReturn io_github_mrrfv_RyzenHVVm::reset(uint16_t cs, uint16_t ip)
 {
     IOLockLock(fLock);
     resetLocked(cs, ip);
@@ -725,7 +702,7 @@ IOReturn com_overlorddev_RyzenHVVm::reset(uint16_t cs, uint16_t ip)
     return kIOReturnSuccess;
 }
 
-IOReturn com_overlorddev_RyzenHVVm::getRegs(RHVRegs *out)
+IOReturn io_github_mrrfv_RyzenHVVm::getRegs(RHVRegs *out)
 {
     IOLockLock(fLock);
     const Vmcb *v = (const Vmcb *)fVmcb.va;
@@ -751,7 +728,7 @@ IOReturn com_overlorddev_RyzenHVVm::getRegs(RHVRegs *out)
     return kIOReturnSuccess;
 }
 
-IOReturn com_overlorddev_RyzenHVVm::setRegs(const RHVRegs *in)
+IOReturn io_github_mrrfv_RyzenHVVm::setRegs(const RHVRegs *in)
 {
     IOLockLock(fLock);
     Vmcb *v = (Vmcb *)fVmcb.va;
@@ -812,7 +789,7 @@ static void kickAction(void *)
         gKickInFlight[cpu] = 0;
 }
 
-void com_overlorddev_RyzenHVVm::kick()
+void io_github_mrrfv_RyzenHVVm::kick()
 {
     fKick = 1;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -821,7 +798,28 @@ void com_overlorddev_RyzenHVVm::kick()
         mp_cpus_call(1ull << cpu, 2 /* NOSYNC */, kickAction, nullptr);
 }
 
-IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
+/* GuestMem.hpp's ReadPhys, over the VM's nested page tables. */
+static int readGuestPhys(void *ctx, uint64_t gpa, void *dst, size_t len)
+{
+    return (int)static_cast<io_github_mrrfv_RyzenHVVmShared *>(ctx)->readPhys(gpa, dst, len);
+}
+
+/*
+ * Are the three bytes at the guest's CS:RIP the VMCALL encoding (0F 01 C1)? AMD has no VMCALL: the guest's VMCALL is #UD.
+ * Like a fetch by the CPU: in long mode the linear address is RIP alone, otherwise CS.base + RIP.
+ */
+static bool udIsVmcall(const Vmcb *v, io_github_mrrfv_RyzenHVVmShared *shared)
+{
+    const rhv::vmm::Paging pg = { v->save.cr0, v->save.cr3, v->save.cr4, v->save.efer };
+    const bool lma = (v->save.efer & rhv::vmx::EFER_LMA) != 0;
+    const uint64_t gla = lma ? v->save.rip : v->save.cs.base + v->save.rip;
+    uint8_t ins[3] = { 0, 0, 0 };
+    if (rhv::vmm::fetchBytes(pg, gla, ins, 3, readGuestPhys, shared) != rhv::vmm::GM_OK)
+        return false;
+    return ins[0] == 0x0F && ins[1] == 0x01 && ins[2] == 0xC1;
+}
+
+IOReturn io_github_mrrfv_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
 {
     IOReturn rc = kIOReturnSuccess;
     Vmcb *v = (Vmcb *)fVmcb.va;
@@ -846,6 +844,18 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
                  (unsigned long long)v->control.nestedCr3);
     }
 
+    /*
+     * Secondary control bit 0 (virtualize APIC accesses) with an APIC-access address: not implemented yet (plan task 2J).
+     * The page stays ordinary guest memory, so behaviour is unchanged. One line per vCPU, and at most a few per boot.
+     */
+    static volatile SInt32 gApicAccessLines;
+    if (fVmx && !fApicWarned && (fVmcs.get(rhv::vmx::F_CPU_BASED2) & 1) && fVmcs.get(0x2014)) {
+        fApicWarned = true;
+        if (OSIncrementAtomic(&gApicAccessLines) < 4)
+            RHV_WARN("virtualize APIC accesses requested; not implemented (plan task 2J), the page is ordinary guest memory"
+                     " (APIC-access address 0x%llx)", (unsigned long long)fVmcs.get(0x2014));
+    }
+
     if (fVmx)
         fVmcs.applyControls();      /* controls and event injection the client set through the VMCS */
 
@@ -855,6 +865,7 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
     uint64_t code = 0;
     bool timeslice = false;
     uint32_t syntheticReason = 0;       /* VMX exit reason to report instead of an external interrupt (TPR below threshold) */
+    bool     udVmcall = false;          /* the #UD exit is the guest's VMCALL (0F 01 C1), reported as VMX reason 18 */
     /*
      * An event waiting to go in (the client's injection, or one whose delivery a host interrupt cut short) when we
      * leave without having run the guest long enough to deliver it. It goes back to the client as IDT-vectoring
@@ -904,7 +915,8 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
         struct NptReadGuard {
             IORWLock *l;
             explicit NptReadGuard(IORWLock *x) : l(x) { IORWLockRead(l); }
-            ~NptReadGuard() { IORWLockUnlock(l); }
+            void release() { if (l) { IORWLockUnlock(l); l = nullptr; } }   /* early, see the #UD exit below */
+            ~NptReadGuard() { release(); }
         } nptGuard(fShared->rw());
         if (fKick && !injectionWaiting()) {     /* a kick that came in while we waited for the page tables */
             fKick = 0;
@@ -936,10 +948,20 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
             needRescan = true;
             continue;
         }
+        if (!svm::activeOnAllUsable() && svm::suspended()) {
+            /* The system is going to sleep or has not finished waking. Give the client an ordinary external-interrupt
+             * exit after a short wait; it calls hv_vcpu_run again and gets in once resume() has turned SVM back on. */
+            fRunCpu = -1;
+            ml_set_interrupts_enabled(ints);
+            nptGuard.release();
+            IOSleep(10);
+            timeslice = true;
+            break;
+        }
         if (!svm::activeOnAllUsable()) {
             fRunCpu = -1;
             ml_set_interrupts_enabled(ints);
-            RHV_ERR("VmRun: SVM was turned off under us (sleep?), not entering the guest");
+            RHV_ERR("VmRun: SVM is off on some CPUs, not entering the guest");
             rc = kIOReturnNotReady;
             break;
         }
@@ -1063,6 +1085,38 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
             continue;
         }
 
+        /*
+         * #UD in VMX mode. Intel's VMCALL (0F 01 C1) is #UD on AMD, so first look at the bytes at CS:RIP: if they are
+         * VMCALL, report it as a VMCALL exit with the length 3 and leave RIP to the client, as on Intel. Otherwise the
+         * client gets the #UD exit when its exception bitmap has bit 6, and when not, the guest gets the #UD back.
+         *
+         * Context: this point has interrupts on and the vCPU lock held, in thread context, so readPhys may allocate and
+         * wait. It also takes the page-table lock for reading, which the NptReadGuard of this iteration already holds:
+         * a recursive read lock can deadlock behind a waiting writer, so the guard is released first. The guest is not
+         * running, and nothing else in this iteration needs the table.
+         */
+        if (fVmx && code == rhv::vmx::SVM_EXIT_EXC_UD) {
+            nptGuard.release();
+            if (udIsVmcall(v, fShared)) {
+                udVmcall = true;
+                v->control.nextRip = v->save.rip + 3;
+                break;
+            }
+            if (fVmcs.get(rhv::vmx::F_EXC_BITMAP) & rhv::vmx::EXC_UD_BIT)
+                break;                              /* the client asked for #UD exits: reported as today */
+            /*
+             * Reflect #UD. An event whose delivery this exit interrupted goes in first (it is still in exitIntInfo); the
+             * instruction has not advanced, so it faults again after that and then reaches this point with nothing pending.
+             */
+            if (v->control.exitIntInfo & (1u << 31)) {
+                v->control.eventInj    = v->control.exitIntInfo;
+                v->control.eventInjErr = v->control.exitIntInfoErr;
+            } else {
+                v->control.eventInj = (1u << 31) | (3u << 8) | 6;
+            }
+            continue;
+        }
+
         if (code == EXIT_INTR || code == EXIT_NMI) {
             /* An event that was being delivered when the host interrupt came in must be injected again. */
             if (v->control.exitIntInfo & (1u << 31)) {
@@ -1152,10 +1206,12 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
                     fShared->npt().lookup(v->control.exitInfo2 & ~(uint64_t)0xFFF, nullptr, &perm);
                     IORWLockUnlock(fShared->rw());
                 }
-                if (!fVmcs.recordExit(perm)) {
+                if (!fVmcs.recordExit(perm, udVmcall)) {
                     vmxTranslated = false;
                     out->reason = RHV_EXIT_UNHANDLED;
                 }      /* e.g. the guest executed an SVM instruction */
+                else if (udVmcall)
+                    out->reason = RHV_EXIT_VMMCALL;     /* the guest's VMCALL, which the client sees as VMX reason 18 */
             }
             RHV_TRACE("VM exit: code=0x%llx info1=0x%llx info2=0x%llx rip=0x%llx",
                       (unsigned long long)code, (unsigned long long)out->info1,
@@ -1176,7 +1232,7 @@ IOReturn com_overlorddev_RyzenHVVm::run(bool skipInstruction, RHVExit *out)
     return rc;
 }
 
-IOReturn com_overlorddev_RyzenHVVm::msrOp(uint32_t op, uint32_t msrNum, uint64_t value, uint64_t *out)
+IOReturn io_github_mrrfv_RyzenHVVm::msrOp(uint32_t op, uint32_t msrNum, uint64_t value, uint64_t *out)
 {
     using namespace rhv::msr;
     if (!fVmx)
@@ -1224,7 +1280,7 @@ IOReturn com_overlorddev_RyzenHVVm::msrOp(uint32_t op, uint32_t msrNum, uint64_t
     return rc;
 }
 
-IOReturn com_overlorddev_RyzenHVVm::getFpu(RHVFpuState *out)
+IOReturn io_github_mrrfv_RyzenHVVm::getFpu(RHVFpuState *out)
 {
     bzero(out, sizeof(*out));
     IOLockLock(fLock);
@@ -1235,7 +1291,7 @@ IOReturn com_overlorddev_RyzenHVVm::getFpu(RHVFpuState *out)
     return kIOReturnSuccess;
 }
 
-IOReturn com_overlorddev_RyzenHVVm::setFpu(const RHVFpuState *in)
+IOReturn io_github_mrrfv_RyzenHVVm::setFpu(const RHVFpuState *in)
 {
     /* Everything XRSTOR or XSETBV would fault on is refused here: a fault in the kernel is a panic. */
     const uint64_t hostX = rhv::fpu::xgetbv0();
@@ -1249,12 +1305,7 @@ IOReturn com_overlorddev_RyzenHVVm::setFpu(const RHVFpuState *in)
     return kIOReturnSuccess;
 }
 
-uint8_t com_overlorddev_RyzenHVVm::debugCpl()
-{
-    return ((const Vmcb *)fVmcb.va)->save.cpl;
-}
-
-IOReturn com_overlorddev_RyzenHVVm::vmcsRead(uint32_t field, uint64_t *value)
+IOReturn io_github_mrrfv_RyzenHVVm::vmcsRead(uint32_t field, uint64_t *value)
 {
     if (!fVmx)
         return kIOReturnUnsupported;
@@ -1264,20 +1315,7 @@ IOReturn com_overlorddev_RyzenHVVm::vmcsRead(uint32_t field, uint64_t *value)
     return r == rhv::vmx::R_OK ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
-IOReturn com_overlorddev_RyzenHVVm::vmcsReadMany(const RHVReadMany *in, RHVReadManyOut *out)
-{
-    bzero(out, sizeof(*out));
-    if (in->count > RHV_READMANY_MAX)
-        return kIOReturnBadArgument;
-    for (uint32_t i = 0; i < in->count; i++) {
-        IOReturn rc = vmcsRead(in->fields[i], &out->values[i]);
-        if (rc != kIOReturnSuccess)
-            return rc;
-    }
-    return kIOReturnSuccess;
-}
-
-IOReturn com_overlorddev_RyzenHVVm::runEx(const RHVRunIn *in, RHVRunOut *out)
+IOReturn io_github_mrrfv_RyzenHVVm::runEx(const RHVRunIn *in, RHVRunOut *out)
 {
     bzero(out, sizeof(*out));
     if (in->nWrites > RHV_RUN_MAX_WRITES)
@@ -1312,7 +1350,7 @@ IOReturn com_overlorddev_RyzenHVVm::runEx(const RHVRunIn *in, RHVRunOut *out)
     return kIOReturnSuccess;
 }
 
-IOReturn com_overlorddev_RyzenHVVm::vmcsWrite(uint32_t field, uint64_t value)
+IOReturn io_github_mrrfv_RyzenHVVm::vmcsWrite(uint32_t field, uint64_t value)
 {
     if (!fVmx)
         return kIOReturnUnsupported;
@@ -1331,7 +1369,7 @@ IOReturn com_overlorddev_RyzenHVVm::vmcsWrite(uint32_t field, uint64_t value)
     }
 }
 
-void com_overlorddev_RyzenHVVm::dumpVmcb(const char *why)
+void io_github_mrrfv_RyzenHVVm::dumpVmcb(const char *why)
 {
     const Vmcb *v = (const Vmcb *)fVmcb.va;
     RHV_ERR("VMCB dump: %s", why);

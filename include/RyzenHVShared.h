@@ -1,7 +1,7 @@
 /*
  * RyzenHVShared.h
  *
- * ABI shared between the kext, the userland shim and the tools.
+ * ABI shared between the kext (the hv_set_traps front end and the IOUserClient) and the tools (rhv-info, hvf-smoke).
  * Plain C, no kernel/userland-only includes, so both sides can use it.
  *
  * Bump RHV_ABI_VERSION whenever a struct or selector below changes.
@@ -15,89 +15,24 @@
 extern "C" {
 #endif
 
-#define RHV_ABI_VERSION 11
-#define RHV_SERVICE_NAME "com_overlorddev_RyzenHV"
+#define RHV_ABI_VERSION 13
+#define RHV_SERVICE_NAME "io_github_mrrfv_RyzenHV"
 #define RHV_MAX_CPUS 64
 /* Largest number of vCPUs in one VM. */
 #define RHV_MAX_VCPUS_PER_VM 16
 
 /*
- * IOUserClient selectors. Add new ones at the end.
+ * IOUserClient selectors. The user client is diagnostics only: no VM is created or run through it. VMs come in
+ * through the hv_set_traps front end (HvFrontend.cpp), the one place where access is decided.
  *
  *   GetInfo      out: struct RHVInfo
  *   ReadLog      in: scalar[0] = cursor            out: struct RHVLogChunk
  *   SetLogLevel  in: scalar[0] = level (root only)
  *   GetStats     out: struct RHVStats
  *   SelfTest     out: scalar[0] = cpus ok, scalar[1] = cpus checked (root only)
- *
- * Phase 1: one VM with one vCPU per user client (root only).
- *   VmCreate     in: scalar[0] = RHV_VMCREATE_* flags
- *                out: scalar[0] = built-in guest RAM size (0 with NO_RAM), scalar[1] = the VM's id (for VmJoin). Needs SVM
- *                active on all CPUs (boot-arg rhv_enable_svm=1). The built-in RAM is
- *                mappable with IOConnectMapMemory64(conn, kRHVMemGuestRam, ...).
- *   VmDestroy
- *   VmReset      in: scalar[0] = CS selector, scalar[1] = IP. Real-mode reset
- *                state, GPRs cleared, RIP = IP, CS.base = CS << 4.
- *   VmSetRegs    in: struct RHVRegs
- *   VmGetRegs    out: struct RHVRegs
- *   VmRun        in: scalar[0] = 1 to resume at the next instruction (skip the
- *                one that caused the previous exit)   out: struct RHVExit
- *
- * Phase 2: guest physical memory backed by the calling process's own pages
- * (the equivalent of hv_vm_map / hv_vm_unmap / hv_vm_protect). All addresses
- * and sizes must be multiples of 4096. The pages are pinned until unmapped or
- * the VM goes away. Mapping over an existing mapping fails (kIOReturnBusy).
- *   VmMap        in: scalar[0] = user virtual address, scalar[1] = guest physical
- *                address, scalar[2] = size, scalar[3] = RHV_MEM_* flags
- *   VmUnmap      in: scalar[0] = guest physical address, scalar[1] = size.
- *                Holes in the range are fine, any sub-range of a mapping works.
- *   VmProtect    in: scalar[0] = guest physical address, scalar[1] = size,
- *                scalar[2] = RHV_MEM_* flags. Every page must be mapped.
- *
- * Phase 3: VMCS access for VMs created with RHV_VMCREATE_VMX (hv_vmx_vcpu_read_vmcs / write_vmcs).
- * The field numbers are Intel's VMCS encodings. Execution controls written this way become VMCB intercepts
- * at every VmRun, and after VmRun the VMX exit reason, qualification, etc. are readable as VMCS_RO_* fields.
- *   VmcsRead     in: scalar[0] = field                       out: scalar[0] = value
- *                (kIOReturnBadArgument for a field the framework does not have)
- *   VmcsWrite    in: scalar[0] = field, scalar[1] = value
- *                (kIOReturnNotWritable for the read-only exit fields)
- *
- * Extended state (x87/SSE/AVX) of the guest, kept by the kext and swapped in and out around VMRUN.
- *   VmGetFpu     out: struct RHVFpuState
- *   VmSetFpu     in: struct RHVFpuState. xcr0 must be a legal XCR0 (x87 set, AVX needs SSE, ...) and a subset of the
- *                host's; area is the XSAVE standard format (the same layout hv_vcpu_read_fpstate returns), and
- *                `size` must equal what VmGetFpu reported. kIOReturnBadArgument otherwise.
- *                A client emulating the guest's XSETBV (VMX exit reason 55) sets xcr0 this way.
- *
- * Guest MSRs (VMX-mode VMs). Only MSRs the vCPU keeps: SYSENTER_*, STAR, LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE,
- * FS_BASE, GS_BASE, PAT, EFER and TSC. Everything else the client emulates itself from the MSR exits.
- *   VmMsr        in: scalar[0] = RHV_MSR_*, scalar[1] = MSR number, scalar[2] = value (WRITE)
- *                out: scalar[0] = value (READ)
- *                kIOReturnBadArgument for an MSR the vCPU does not keep (and for NATIVE on EFER)
- *   VmKick       no arguments. Makes a running VmRun (on another thread) return soon with RHV_EXIT_TIMESLICE, which a
- *                VMX-mode client sees as an external-interrupt exit, like hv_vcpu_interrupt does. Does not wait.
- *
- * More than one vCPU (ABI 9). One user client is one vCPU. The first client creates the VM (VmCreate); every further vCPU
- * is another user client of the same task that joins it. All the VM-wide calls (VmMap, VmUnmap, VmProtect) work from any
- * of them; every other call acts on that client's own vCPU. The VM lives until its last vCPU is destroyed.
- *   VmJoin       in: scalar[0] = RHV_VMCREATE_* flags (the same as VmCreate was given), scalar[1] = the VM's id
- *                out: scalar[0] = the vCPU's index in the VM (0 is the one that created it)
- *                kIOReturnNotFound when there is no such VM of this task, kIOReturnNoResources when it is full
- *                (RHV_MAX_VCPUS_PER_VM)
- *
- * ABI 10: VmRunEx also returns the CPU-based controls. ABI 11: and the whole segment group (selectors, limits, GDTR/IDTR,
- * access rights, bases), so the client needs no second call after an exit. The kext also offers the TPR shadow:
- * a guest MOV to CR8 does not exit unless the client has set a non-zero TPR threshold (VMCS 0x401C) and the new TPR is
- * below it, which is reported as VMX exit reason 43.
- *
- * Fast path (ABI 8). A guest exit costs the client dozens of register/VMCS accesses, and every kernel call is
- * microseconds, so the shim batches them: one call applies buffered state, runs, and returns what the client reads
- * after every exit.
- *   VmRunEx      in: struct RHVRunIn   out: struct RHVRunOut
- *                Applies `regs` (when RHV_RUN_REGS) and `writes[]` in order (VmcsWrite semantics; the first failure
- *                stops everything and its index is returned in out->failedWrite), runs the guest unless
- *                RHV_RUN_NO_RUN, then returns the exit, the registers and the VMCS fields listed in kRhvRunFields[].
- *   VmcsReadMany in: struct RHVReadMany   out: struct RHVReadManyOut. VmcsRead for up to RHV_READMANY_MAX fields.
+ *   HvControl    in: scalar[0] = kRHVHv* command, scalar[1] = value
+ *                out: scalar[0] = kRHVHvState* bits, scalar[1] = CPUs turned on (kRHVHvSvmRescan, 0 otherwise).
+ *                Every command except kRHVHvGet needs root.
  */
 enum {
     kRHVMethodGetInfo = 0,
@@ -105,47 +40,18 @@ enum {
     kRHVMethodSetLogLevel,
     kRHVMethodGetStats,
     kRHVMethodSelfTest,
-    kRHVMethodVmCreate,
-    kRHVMethodVmDestroy,
-    kRHVMethodVmReset,
-    kRHVMethodVmSetRegs,
-    kRHVMethodVmGetRegs,
-    kRHVMethodVmRun,
-    kRHVMethodVmMap,
-    kRHVMethodVmUnmap,
-    kRHVMethodVmProtect,
-    kRHVMethodVmcsRead,
-    kRHVMethodVmcsWrite,
-    kRHVMethodVmGetFpu,
-    kRHVMethodVmSetFpu,
-    kRHVMethodVmMsr,
-    kRHVMethodVmKick,
-    kRHVMethodVmRunEx,
-    kRHVMethodVmcsReadMany,
-    kRHVMethodVmJoin,
-    kRHVMethodHvControl,    /* appended without an ABI bump: nothing that exists uses it. 2 scalars in (cmd, value), 2 scalars out (state, mode) */
+    kRHVMethodHvControl,
     kRHVMethodCount
 };
 
-/* clientMemoryForType() types. */
-enum { kRHVMemGuestRam = 0 };
-
-/* kRHVMethodHvControl, front end A (kext/Source/HvFrontend.cpp). */
+/* kRHVMethodHvControl commands, front end (kext/Source/HvFrontend.cpp). */
 enum {
-    kRHVHvGet     = 0,   /* value ignored */
-    kRHVHvMode    = 1,   /* value 0: unregister the traps; 1: register, answer HV_UNSUPPORTED; 2: register, answer success */
-    kRHVHvSysctl  = 2,   /* value 0/1: kern.hv_support shows 1 (needs the traps registered) */
-    kRHVHvTpr     = 3,   /* value 0/1: offer the TPR shadow to the VMs created from now on, except HyperKit's (default 1, boot-arg rhv_tpr_shadow) */
-    kRHVHvSvmLimit  = 4, /* debugging, value N: forget the CPUs from index N up, as if they were offline when the kext started (rescan brings them back) */
-    kRHVHvSvmRescan = 5, /* debugging: look for CPUs that came online late and turn SVM on there; state[1] is how many were enabled */
-    kRHVHvDebug     = 6, /* debugging, value = flags: bit 0 records the last 512 exits of every client's vCPUs (off by default), bit 1 freezes the recording when a vCPU stays in one page of kernel code with interrupts off for 24 timeslice exits */
-    kRHVHvFlightDump = 7, /* debugging, value N: writes N recorded exits to the kernel log (`rhv-info log`); value = N | (SKIP << 16): the newest SKIP exits are left out */
-    kRHVHvReadGuest  = 8  /* debugging, value = a 64-bit guest virtual address: walks the guest's page tables (CR3 of the last recorded exit) and logs 256 bytes there */
+    kRHVHvGet       = 0,   /* value ignored */
+    kRHVHvTpr       = 1,   /* value 0/1: offer the TPR shadow to the VMs created from now on (default 1, boot-arg rhv_tpr_shadow) */
+    kRHVHvSvmRescan = 2    /* look for CPUs that came online late and turn SVM on there */
 };
-/* state bits returned in scalarOutput[0] */
-enum { kRHVHvStateRegistered = 1u << 0, kRHVHvStateSysctl = 1u << 1, kRHVHvStateTpr = 1u << 2 };
-
-#define RHV_GUEST_RAM_SIZE (1u << 20)   /* built-in RAM: 1 MiB at guest physical 0 */
+/* state bits returned in scalarOutput[0]: registered as the hv_set_traps front end, TPR shadow offered */
+enum { kRHVHvStateRegistered = 1u << 0, kRHVHvStateTpr = 1u << 1 };
 
 /* VmMsr operations. */
 enum {
@@ -155,7 +61,8 @@ enum {
     RHV_MSR_NATIVE_DISABLE = 3
 };
 
-/* Guest extended state. The area is the XSAVE standard format; `size` is the host's XSAVE size for its XCR0. */
+/* Guest extended state, as Vm::getFpu / Vm::setFpu pass it to the front end. The area is the XSAVE standard format;
+ * `size` is the host's XSAVE size for its XCR0. */
 #define RHV_FPU_AREA_MAX 3072
 typedef struct RHVFpuState {
     uint64_t xcr0;
@@ -164,10 +71,9 @@ typedef struct RHVFpuState {
     uint8_t  area[RHV_FPU_AREA_MAX];
 } RHVFpuState;
 
-/* VmCreate flags. */
+/* Flags of a VM, as the core's Vm::create takes them (the front end sets them from the client's request). */
 enum {
-    RHV_VMCREATE_NO_RAM = 1u << 0,   /* do not map the built-in 1 MiB, the guest starts empty */
-    RHV_VMCREATE_VMX    = 1u << 1    /* the client drives the guest through VMCS fields (Hypervisor.framework style) */
+    RHV_VMCREATE_VMX = 1u << 0       /* the client drives the guest through VMCS fields (Hypervisor.framework style) */
 };
 
 /* VmMap / VmProtect flags, same values as hv_memory_flags_t. Write or execute imply read. */
@@ -223,20 +129,12 @@ typedef struct RHVInfo {
 
 /* Event counters kept by the kext, for "did that code path run at all?" questions. */
 typedef struct RHVStats {
-    uint64_t probeRuns;
-    uint64_t enableCalls;
     uint64_t enableCpusOk;       /* CPUs that took the SVM enable path */
     uint64_t enableFailures;
-    uint64_t disableCalls;
     uint64_t sleepEvents;
     uint64_t wakeEvents;
-    uint64_t clientOpens;
-    uint64_t clientCalls;
     uint64_t assertFailures;
-    uint64_t selftestRuns;
-    uint64_t selftestCpusOk;
     uint64_t logBytesTotal;      /* bytes ever written to the kernel log ring */
-    uint64_t logLevel;           /* current RHV_LOG_* level */
     uint64_t vmCreates;
     uint64_t vmRuns;             /* VmRun calls */
     uint64_t vmExits;            /* #VMEXITs of every kind, incl. host interrupts */
@@ -250,7 +148,7 @@ typedef struct RHVStats {
     uint64_t vmFpuMismatches;    /* host x87/SSE state differed after a VMRUN round trip: must stay 0 */
 } RHVStats;
 
-/* Guest registers as seen by userland (VmGetRegs / VmSetRegs). */
+/* Guest registers, as Vm::getRegs / Vm::setRegs pass them to the front end. */
 typedef struct RHVRegs {
     uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp;
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
@@ -294,7 +192,7 @@ typedef struct RHVExit {
     uint64_t rip;                /* guest RIP at the exit */
 } RHVExit;
 
-/* ---- VmRunEx / VmcsReadMany (ABI 8) ---- */
+/* ---- VmRunEx (ABI 8) ---- */
 
 /* RHVRunIn.flags */
 enum {
@@ -343,17 +241,6 @@ typedef struct RHVRunOut {
     uint64_t fields[RHV_RUN_NFIELDS];             /* RHV_RUN_FIELDS_LIST order */
 } RHVRunOut;
 
-#define RHV_READMANY_MAX 48
-
-typedef struct RHVReadMany {
-    uint32_t count;                               /* <= RHV_READMANY_MAX */
-    uint32_t fields[RHV_READMANY_MAX];
-} RHVReadMany;
-
-typedef struct RHVReadManyOut {
-    uint64_t values[RHV_READMANY_MAX];
-} RHVReadManyOut;
-
 /*
  * One read of the kernel log ring. Fixed size (4096 bytes) so the IOKit
  * dispatch table can check it. `cursor` is an absolute byte offset into the
@@ -373,7 +260,7 @@ typedef struct RHVLogChunk {
 
 /* Compile-time size checks that work in both C and C++. */
 typedef char rhv_assert_log_chunk_size[(sizeof(RHVLogChunk) == RHV_LOG_CHUNK_SIZE) ? 1 : -1];
-typedef char rhv_assert_stats_size[(sizeof(RHVStats) == 25 * sizeof(uint64_t)) ? 1 : -1];
+typedef char rhv_assert_stats_size[(sizeof(RHVStats) == 17 * sizeof(uint64_t)) ? 1 : -1];
 typedef char rhv_assert_regs_size[(sizeof(RHVRegs) == 18 * sizeof(uint64_t)) ? 1 : -1];
 typedef char rhv_assert_fpu_size[(sizeof(RHVFpuState) == 16 + RHV_FPU_AREA_MAX) ? 1 : -1];
 typedef char rhv_assert_exit_size[(sizeof(RHVExit) == 48) ? 1 : -1];

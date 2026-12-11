@@ -1,150 +1,130 @@
 # RyzenHV
 
-Virtual machines and Docker on a **Hackintosh with an AMD Ryzen**.
+## Warning: LLM-generated code
 
-On an Intel Mac, Docker Desktop, Parallels, VirtualBox and QEMU use Apple's `Hypervisor.framework`, which is built on Intel's VT-x. On a Ryzen it
-reports "not supported" (`kern.hv_support` is 0) and they do not start. RyzenHV is a kernel extension that gives them the same API on top of AMD-V (SVM),
-so the unmodified apps run.
+This is LLM slop. This minimal fork was written with Claude Opus 5.5 (Anthropic) under human direction and has been tested on one machine only. The original project it is based on also appears to be AI-written. RyzenHV is a kernel extension, so a bug can panic the machine. Review the code before you trust it with work you care about.
 
-> **This is an experimental project.** Test it on a USB stick with its own copy of your OpenCore EFI first, and always keep a working EFI **without** the kext.
-> A mistake in kernel code is a panic.
+RyzenHV is a kernel extension that lets an AMD Ryzen Hackintosh run apps built on Apple's Hypervisor.framework and
+Virtualization.framework. Apple ships these frameworks for Macs with Intel VT-x. On a Ryzen the kernel has no hypervisor
+provider, `kern.hv_support` stays 0, and apps such as QEMU, the Android Emulator or Docker Desktop refuse to start.
 
-## What works
+RyzenHV registers with the kernel in place of Apple's AppleHV and implements the same interface on AMD-V (SVM). The
+unmodified frameworks and the apps built on them then run. Nothing is patched, no library is injected into apps, and there
+is no installer app or launch daemon.
 
-| software | state |
-|---|---|
-| **Docker Desktop 4.97.0** (the Intel build) | works with Docker's own, unmodified files: engine, `docker run`, builds, 16 vCPUs |
-| **Parallels Desktop 26.5.0** (build 57613 tested; other builds are tried if their code matches, see below) | **Windows 10 works**: 1–4 vCPUs, keyboard, network, shared folders, Parallels Tools, suspend and resume. A boot takes about 20 seconds. Windows 11 worked in the older (shim) mode |
-| **VirtualBox 7.x** | experimental: version 7.2.22 runs a Windows 10 installation onto a disk (reported by a user, a second report would help). VirtualBox 6.x does **not** work (see below) |
-| **VMware Fusion 26** | **not working yet**: with 0.7.5 the BIOS and its SMM entry work and Windows starts, but the installer stops at the Windows boot logo |
-| **QEMU** with `-accel hvf` | boots Linux |
+The kext is experimental. A bug in kernel code is a kernel panic, so keep a working EFI without the kext on a second boot
+entry.
 
-Tested on one machine: **Ryzen 7 5800H, macOS Sequoia 15.8.1, OpenCore**. macOS 26 (Tahoe) has not been tried by the author. A user reported (issue 1) that on macOS 26.7.1 with a Ryzen 9 5900X (24 logical CPUs) only one CPU core was online
-when the kext started, so SVM was switched on for that core only and VMs did not run. Version 0.7.4 looks for the late cores again when a VM starts; that user confirmed that
-Parallels (the older shim mode) then runs a fresh Windows 11 LTSC installation, also with 3D acceleration on an RX 6800.
+## Status
 
-**Not verified:** sleep and wake of the Mac, runs of many hours, 3D acceleration in Parallels (it crashes with the third-party NVIDIA Metal driver on the author's machine, keep it
-off there; it works on an AMD GPU according to a user), Windows 11 or Linux guests in Parallels' native mode, other Parallels builds.
+Tested on 2026-12-11 with macOS 26.7.3 (Tahoe), a Ryzen 5 3600 and OpenCore.
 
-## Install (the ready-made build)
+| Software | Result | Notes |
+|---|---|---|
+| Docker Desktop 4.102 | works | Virtualization.framework engine |
+| Podman 5.8 | works | `podman machine` with the applehv provider |
+| Android Emulator 37.3 | works | API 35 x86_64 image |
+| Virtualization.framework | works | a Linux guest boots (`tools/vz-probe`) |
+| UTM | untested | needs a GUI session. Its QEMU and Apple backends use the same paths as the Android Emulator and Virtualization.framework |
+| VirtualBox | not supported | uses its own kernel driver, not Hypervisor.framework |
+| Parallels Desktop, Docker Desktop HyperKit engine | not supported | both check the host CPU vendor themselves, and only patching the application could get past that |
 
-You need **SVM Mode switched on in the BIOS**. Nothing has to be compiled: no Xcode, no Homebrew.
+## What changed from the original
 
-1. Download the archive `ryzenhv-<version>-macos-x86_64.tar.gz` from the Releases page of the project.
-2. Unpack it and open a terminal there:
-   ```bash
-   tar xzf ryzenhv-*-macos-x86_64.tar.gz && cd ryzenhv-*/
-   xattr -dr com.apple.quarantine .      # if you downloaded it with a browser
-   ```
-3. Put the kext into your OpenCore EFI (use the **test EFI** first). This also adds the boot-args and keeps a backup of `config.plist`:
-   ```bash
-   ./rhv kext --native
-   ```
-   Restart from that EFI.
-4. Check everything: `./rhv doctor`. It says what to fix.
-5. Make `kern.hv_support` turn on by itself at every start (Parallels needs it; it is 0 after each restart):
-   ```bash
-   ./rhv autostart install
-   ```
-6. Then whatever you use:
-   - **Docker Desktop:** `./rhv docker-desktop get` (downloads exactly version 4.97.0 from docker.com; skip it if you have that build), quit Docker if it runs, then
-     `./rhv docker-desktop`, then start Docker as usual.
-   - **Parallels Desktop:** `./rhv parallels native`. To undo: `./rhv parallels undo`.
-   - **VirtualBox 7.x:** nothing to install, it uses the kext by itself.
+RyzenHV started as a fork of [ryzen-hypervisor.framework](https://github.com/OverlordDev/ryzen-hypervisor.framework) by OverlordDev and is maintained separately; the lists below show what this fork removed and added.
+The fork keeps the kernel side and drops the rest.
 
-There is also a small app, **RyzenHV**, with buttons for the same steps (kext, automatic start, Parallels, Docker); download it from the same Releases page.
+Removed:
 
-## Creating virtual machines the right way
+- the injected shim library and the in-memory patching of applications
+- the manager app and the launch daemon
+- the Docker, Parallels and other application-specific scripts
+- release bundling (the bundled QEMU and its license files)
+- VM creation through the IOUserClient, and the debug tools built on it
 
-### Parallels Desktop
+Added or changed:
 
-1. Create the VM in Parallels as usual (a Windows 10 ISO works best; it is what was tested).
-2. **Before the first start**, with the VM stopped, set three things (replace the name):
-   ```bash
-   prlctl set "My Windows" --hypervisor-type apple
-   prlctl set "My Windows" --cpus 4
-   prlctl set "My Windows" --3d-accelerate off --high-resolution off --high-resolution-in-guest off --vertical-sync off
-   ```
-   The hypervisor type must be **Apple**. 1 to 4 vCPUs were tested. Parallels switches 3D acceleration on again in every **new** VM and it crashes here, so run
-   `./rhv parallels fix-vms` (or the button in the app) after you create each VM.
-3. **Do not hard-stop the VM** (kill, "Stop" with force) during the installation or the first start. Windows may land in "Why did my PC restart?" and automatic repair.
-4. Install **Parallels Tools** in the guest: they give you shared folders, the clipboard and `prlctl exec`.
-5. Give the VM only the memory it needs (4–8 GB is plenty). The kext keeps the guest's memory in RAM while the VM runs.
-6. **Keep the Parallels Desktop app open** when you suspend a VM. With only its background service running, suspending hung twice in the author's tests and the VM
-   could not be stopped until a restart. With the app open it worked every time. If you are not sure, shut Windows down instead of suspending.
-7. After you change the number of vCPUs, shut Windows down completely: `shutdown /s /full /t 0` (Windows' "fast startup" would remember the old count).
-8. After a Parallels update run `./rhv parallels native` again. Only build 57613 (26.5.0) has been tested. For another build `./rhv parallels` looks at the installed files (`./rhv parallels check` shows the same): the places RyzenHV patches (the CPU-vendor check in `prl_vm_app` and in `libMonitor.dylib`, and libMonitor's keyboard handler) are searched by their bytes, in the few forms the same code can take, and the setup goes on only if each is found exactly once, with a warning that the build is untested. If one is not found it stops and says which.
+- the kext registers as the hypervisor provider and sets `kern.hv_support` by default
+- the entitlement check works the way Apple's AppleHV does it (`rhv_entitlement`)
+- the same CPUID filter applies to every client
+- VMCALL emulation for Windows guests: the #UD raised by `0F 01 C1` is reported as a VMCALL exit
+- Tahoe (macOS 26) support
+- a smaller diagnostics interface (`rhv-info`) that creates no VMs
 
-### VirtualBox 7.x
+## Requirements
 
-- Use **7.x** (7.2.22 was tested). VirtualBox 6.x was reported to stop with `VERR_SVM_IN_USE` (issue 2): it loads its own driver, which most likely wants to switch AMD-V on
-  itself while RyzenHV already keeps it on. 7.x has no driver on macOS and goes through the kext.
-- In the "New Virtual Machine" window **tick "Skip Unattended Installation"**. The unattended helper adds its own auxiliary ISO; with a custom Windows 10 image that
-  failed with `VERR_ALREADY_EXISTS` and the VM did not even start (it is a VirtualBox setting, not a RyzenHV problem).
-- Type: Windows 10 (64-bit), EFI on, **2 or more vCPUs**, 4 GB of RAM, a new virtual disk of 50 GB or more, and the Windows ISO in the optical drive.
-- At the start the installer says "Press any key to boot from CD or DVD": click into the VM window and press a key quickly.
-- Leave nested virtualization **off** (not tested).
-- VirtualBox's log says `Turtle execution mode`: that is normal here, it means it runs slower than on a real Intel Mac. The installer reaches the disk page in about a
-  minute; a complete installation onto a disk has not been checked yet.
+- An AMD Ryzen with SVM (AMD-V) and nested page tables (NPT). Enable SVM in the BIOS. If it is off, `rhv-info` reports
+  `disabledByBios=1`, and the kext cannot change that.
+- OpenCore as the boot loader, with a second entry that boots without the kext.
+- The Xcode command line tools, to build.
 
-### Docker Desktop
+## Install
 
-- Only the **Intel build 4.97.0** is supported; `./rhv docker-desktop get` installs it. Turn off automatic updates in Docker's settings; after an update run
-  `./rhv docker-desktop` again.
-- Quit Docker Desktop before running `./rhv docker-desktop`. The step also switches Docker to its HyperKit engine (not "Virtualization framework"); that is on purpose.
-- If Docker does not start after a restart of the Mac, delete the leftover file `~/Library/Containers/com.docker.docker/Data/vms/0/hyperkit.pid` and start it again.
+There is no installer. The kext is copied by hand into the EFI partition.
 
-### For every VM
+1. Build (see Building below).
+2. Mount the EFI partition of a test USB stick and run `./scripts/install-to-efi.sh <EFI mount point>`. The script puts the kext
+   into `EFI/OC/Kexts`, moves any older copy aside, and does not edit `config.plist`.
+3. Add the kext once under Kernel > Add:
 
-- Shut the VMs down before you restart the Mac. Sleep and wake of the Mac with a running VM has not been tested.
-- One VM program at a time is the safest. Docker next to a running Parallels VM worked in short tests.
-- If a VM does not start, first check `sysctl kern.hv_support`: it must print **1**. If it prints 0, run `./rhv autostart install` (once) or `./bin/rhv-info hv sysctl 1`.
+   | Field | Value |
+   |---|---|
+   | Arch | Any |
+   | BundlePath | RyzenHV.kext |
+   | ExecutablePath | Contents/MacOS/RyzenHV |
+   | PlistPath | Contents/Info.plist |
+   | MinKernel | 25.0.0 (macOS 26) |
+   | MaxKernel | empty |
+   | Enabled | true |
+   | Comment | RyzenHV |
 
-## If something goes wrong
+4. Boot from the test stick and run `rhv-info`. The first-boot checks are in [docs/RYZENTOSH.md](docs/RYZENTOSH.md).
 
-- `./rhv doctor` shows what is missing.
-- `./bin/rhv-info` shows the CPU and SVM state; `./bin/rhv-info log` is the kernel log of the kext. Attach it when you open an issue.
-- If the Mac does not boot: choose the **fallback EFI without the kext** in OpenCore, or add the boot-arg `-rhv_off` (then the kext does nothing).
-- Run `./rhv` from the unpacked **archive**, not from a copy of the source code: the checks need the files that only the archive has.
+Installing the kext is the opt-in, so no boot-args are needed.
 
-## For developers
+## Boot-args
 
-Build from source (needs Xcode's command line tools):
+Set them in `Misc > Boot > boot-args`. Each default applies when the boot-arg is absent.
+
+| Boot-arg | Default | Meaning |
+|---|---|---|
+| `-rhv_off` | off | emergency switch: the kext loads and does nothing |
+| `rhv_enable_svm=0` | on | do not enable SVM; the kext only reads the CPUs |
+| `rhv_hv=0` | on | do not register as the hypervisor provider; AppleHV keeps its place |
+| `rhv_tpr_shadow=0` | on | do not offer the TPR shadow to clients |
+| `rhv_entitlement=0\|1\|2` | 1 | entitlement check: 0 none, 1 log only, 2 refuse callers without `com.apple.security.hypervisor` or `com.apple.vm.hypervisor` |
+| `rhv_loglevel=N` | 3 | kernel log level, 0 (none) to 5 (trace) |
+| `rhv_allow_users=1` | off | lets the local console user run the diagnostics that change state (otherwise root only) |
+
+## Building
 
 ```bash
-make test                # the pure logic, runs anywhere
-make kext tools shim     # build/RyzenHV.kext, build/rhv-info, the shim
-./scripts/install-to-efi.sh /Volumes/EFI    # copies the kext into a mounted OpenCore EFI
+make test     # host unit tests, run on any Mac
+make kext     # build/RyzenHV.kext, cross-compiled for x86_64
+make tools    # build/rhv-info and build/hvf-smoke
+make all      # tools and kext
+make clean
 ```
 
-Boot-args: `rhv_enable_svm=1` (turn SVM on, off by default), `rhv_allow_users=1` (VMs run as a normal user), `rhv_hv=1` (native mode: the kext is the hypervisor provider),
-`rhv_tpr_shadow=0` (do not offer the TPR shadow), `rhv_selftest`, `rhv_loglevel`, `rhv_stage`, `-rhv_off`. Diagnostics:
+`make kext` also checks the kext's imported symbols against the running kernel (`scripts/check-kext-symbols.sh`).
 
-```
-rhv-info                  CPU / SVM
-rhv-info log [-f]         kernel ring log (-f: follow)
-rhv-info stats            event counters
-rhv-info hv               native mode state; "hv sysctl 0|1", "hv tpr 0|1"
-sudo rhv-info selftest    check EFER/VM_HSAVE_PA on every core
-```
+## Tools
 
-Layout of the sources:
+| Tool | Purpose |
+|---|---|
+| `rhv-info` | CPU and SVM state, kernel log, counters, self-test and front end state. The command list is in [docs/DEBUGGING.md](docs/DEBUGGING.md) |
+| `hvf-smoke` | acceptance test on the public Hypervisor.framework API: VM and vCPU life cycle, memory, registers, MSRs, FPU state, I/O exits, interrupts from another thread, read-only mappings |
+| `tools/vz-probe` | go/no-go probe for Virtualization.framework: boots a Linux guest and prints every error (see its README) |
+| `tools/hv-abi-dump` | read-only collection of the Hypervisor.framework, Virtualization.framework and kernel `hv_*` ABI, and the kext state (see its README) |
 
-```
-kext/                     the kext: SVM, VMCB, VMRUN, nested page tables, the native front end for Hypervisor.framework
-shim/                     the userland layer for the older (shim) mode and the stand-in library used by native Parallels
-tools/                    rhv-info and the acceptance tests of each phase (hvf-smoke is a test VMM on the public API)
-scripts/                  installers and helpers (Parallels, Docker Desktop, the boot service, EFI install)
-release/                  the `rhv` installer and the packaging of the archive
-app/                      the RyzenHV app (SwiftUI)
-tests/                    unit tests, run by `make test`
-docs/                     the technical documentation (architecture, native mode, debugging)
-```
+## Documentation
+
+- [docs/RYZENTOSH.md](docs/RYZENTOSH.md): BIOS, OpenCore and the first boots
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the layers, the VMX to SVM translation and the source layout
+- [docs/NATIVE.md](docs/NATIVE.md): the hv_set_traps front end, access control, CPUID filter, VMCALL and TPR shadow
+- [docs/DEBUGGING.md](docs/DEBUGGING.md): logs, counters, self-test and recovery
+- [docs/REVERSING.md](docs/REVERSING.md): collecting the framework ABI from Apple's binaries
 
 ## License
 
-MIT, see `LICENSE`. You may use, change and redistribute the code, also in your own projects, as long as the copyright notice
-and the license text stay with it, so the author is always credited. The archive ships QEMU, which has its own licenses
-(`LICENSES/`). The repository contains nothing from Parallels, Docker or VirtualBox. If you port code from other projects, keep their
-copyright: bhyve (FreeBSD, BSD) can be ported with its copyright kept; Linux KVM is GPL: copying code is not allowed,
-reading it as a reference is.
+MIT, see [LICENSE](LICENSE). The tree contains no code from FreeBSD bhyve or Linux KVM.

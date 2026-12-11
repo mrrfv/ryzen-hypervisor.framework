@@ -1,14 +1,13 @@
 /*
  * Vm.hpp - a virtual machine: one shared part and one object per vCPU.
  *
- * com_overlorddev_RyzenHVVmShared is what all vCPUs of a VM have in common: the nested page tables (guest physical ->
- * pinned memory, built by rhv::npt::Table), the optional built-in RAM and the list of the vCPUs. com_overlorddev_RyzenHVVm
+ * io_github_mrrfv_RyzenHVVmShared is what all vCPUs of a VM have in common: the nested page tables (guest physical ->
+ * pinned memory, built by rhv::npt::Table) and the list of the vCPUs. io_github_mrrfv_RyzenHVVm
  * is one vCPU: it owns the VMCB, the host VMCB, the I/O and MSR permission bitmaps and the guest's general purpose
  * registers, and has its own lock, so vCPUs run in parallel on different host threads.
  *
- * Guest memory comes from two places: the optional built-in 1 MiB at guest
- * physical 0 (kernel memory userland can map), and VmMap, which pins pages of the
- * calling process. Both end up as 4 KiB NPT entries pointing into a Backing.
+ * Guest memory comes from VmMap, which pins pages of the calling process. It ends up as 4 KiB NPT entries pointing
+ * into a Backing.
  *
  * A vCPU's own state is serialised by its lock: VmRun holds it while the guest runs, which is bounded by the time slice
  * (see Vm.cpp). The page tables have a reader/writer lock: a vCPU holds it for reading while it is inside the guest, and
@@ -40,16 +39,16 @@ struct GuestGprs {
 } // namespace rhv
 
 
-class com_overlorddev_RyzenHVVm;
+class io_github_mrrfv_RyzenHVVm;
 
-class com_overlorddev_RyzenHVVmShared : public OSObject {
-    OSDeclareDefaultStructors(com_overlorddev_RyzenHVVmShared)
+class io_github_mrrfv_RyzenHVVmShared : public OSObject {
+    OSDeclareDefaultStructors(io_github_mrrfv_RyzenHVVmShared)
 
 public:
-    /* flags: RHV_VMCREATE_*. `owner` is the task that created it (a vCPU may only join from the same task). */
-    static com_overlorddev_RyzenHVVmShared *create(uint32_t flags, task_t owner, IOReturn *err);
+    /* `owner` is the task that created it (a vCPU may only join from the same task). */
+    static io_github_mrrfv_RyzenHVVmShared *create(task_t owner, IOReturn *err);
     /* Looks a VM up by id; takes a reference, nullptr when there is none or it belongs to another task. */
-    static com_overlorddev_RyzenHVVmShared *find(uint64_t id, task_t owner);
+    static io_github_mrrfv_RyzenHVVmShared *find(uint64_t id, task_t owner);
 
     bool init() override;
     void free() override;
@@ -57,8 +56,6 @@ public:
     uint64_t            id() const { return fId; }
     rhv::npt::Table    &npt() { return fNpt; }
     IORWLock           *rw() const { return fRw; }
-    IOMemoryDescriptor *ramDescriptor() const { return fRam; }
-    uint32_t            ramSize() const { return fRam ? RHV_GUEST_RAM_SIZE : 0; }
 
     /* hv_vm_map / unmap / protect. See RyzenHVShared.h for the exact rules. */
     IOReturn map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size, uint32_t flags);
@@ -68,8 +65,8 @@ public:
     IOReturn readPhys(uint64_t gpa, void *dst, size_t len);
 
     /* The vCPUs, for kicking them out of the guest. attach() fails with kIOReturnNoResources when the VM is full. */
-    IOReturn attach(com_overlorddev_RyzenHVVm *vcpu, uint32_t *index);
-    void     detach(com_overlorddev_RyzenHVVm *vcpu);
+    IOReturn attach(io_github_mrrfv_RyzenHVVm *vcpu, uint32_t *index);
+    void     detach(io_github_mrrfv_RyzenHVVm *vcpu);
     void     kickAll();
 
     /* A pinned buffer (user or kernel) and how many NPT pages still point into it. */
@@ -80,7 +77,7 @@ public:
     };
 
 private:
-    bool     setup(uint32_t flags, task_t owner);
+    bool     setup(task_t owner);
     IOReturn mapDescriptorLocked(IOMemoryDescriptor *md, uint64_t gpa, uint64_t size, uint32_t perm);
     static void dropPage(Backing *b);
     static void releaseOwner(void *ctx, void *owner);
@@ -89,14 +86,13 @@ private:
     task_t                    fOwner;
     IORWLock                 *fRw;
     IOLock                   *fRegLock;
-    com_overlorddev_RyzenHVVm *fVcpus[RHV_MAX_VCPUS_PER_VM];
-    IOBufferMemoryDescriptor *fRam;
+    io_github_mrrfv_RyzenHVVm *fVcpus[RHV_MAX_VCPUS_PER_VM];
     rhv::npt::Table           fNpt;
     uint64_t                  fPagesMapped;
 };
 
-class com_overlorddev_RyzenHVVm : public OSObject {
-    OSDeclareDefaultStructors(com_overlorddev_RyzenHVVm)
+class io_github_mrrfv_RyzenHVVm : public OSObject {
+    OSDeclareDefaultStructors(io_github_mrrfv_RyzenHVVm)
 
 public:
     /*
@@ -104,18 +100,14 @@ public:
      * kIOReturnUnsupported if the CPU lacks NPT or NRIPS. With `shared` null a new VM is made (this is its first vCPU),
      * otherwise the vCPU joins that VM (kIOReturnNoResources when it is full).
      */
-    static com_overlorddev_RyzenHVVm *create(const RHVInfo &info, uint32_t flags, task_t owner,
-                                             com_overlorddev_RyzenHVVmShared *shared, IOReturn *err);
+    static io_github_mrrfv_RyzenHVVm *create(const RHVInfo &info, uint32_t flags, task_t owner,
+                                             io_github_mrrfv_RyzenHVVmShared *shared, IOReturn *err);
 
-    com_overlorddev_RyzenHVVmShared *shared() const { return fShared; }
+    io_github_mrrfv_RyzenHVVmShared *shared() const { return fShared; }
     uint32_t                         index() const { return fIndex; }
 
     bool init() override;
     void free() override;
-
-    /* nullptr when created with RHV_VMCREATE_NO_RAM (and for a vCPU that joined). */
-    IOMemoryDescriptor *ramDescriptor() const { return fShared->ramDescriptor(); }
-    uint32_t            ramSize() const { return fShared->ramSize(); }
 
     /* hv_vm_map / unmap / protect. See RyzenHVShared.h for the exact rules. */
     IOReturn map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size, uint32_t flags);
@@ -127,12 +119,10 @@ public:
     IOReturn setRegs(const RHVRegs *in);
     IOReturn run(bool skipInstruction, RHVExit *out);
     IOReturn runEx(const RHVRunIn *in, RHVRunOut *out);            /* VmRunEx: apply, run, report in one call */
-    IOReturn vmcsReadMany(const RHVReadMany *in, RHVReadManyOut *out);
 
     /* VMX mode (RHV_VMCREATE_VMX): the Hypervisor.framework view of the guest. */
     bool     isVmx() const { return fVmx; }
     IOReturn vmcsRead(uint32_t field, uint64_t *value);
-    uint8_t  debugCpl();                                          /* the CPL the VMCB holds (debugging, rhv-info hv flightdump) */
     IOReturn vmcsWrite(uint32_t field, uint64_t value);
 
     /* Guest x87/SSE/AVX state and XCR0. */
@@ -153,7 +143,7 @@ private:
     void     dumpVmcb(const char *why);
 
     IOLock                   *fLock;
-    com_overlorddev_RyzenHVVmShared *fShared;
+    io_github_mrrfv_RyzenHVVmShared *fShared;
     uint32_t                  fIndex;
     rhv::PhysMem              fVmcb;
     rhv::PhysMem              fHostVmcb;
@@ -171,6 +161,7 @@ private:
     rhv::GuestGprs            fGprs;
     bool                      fFirstRun;
     bool                      fHaveNextRip;
+    bool                      fApicWarned;       /* the "virtualize APIC accesses" note was logged for this vCPU */
 };
 
 #endif /* RYZENHV_VM_HPP */

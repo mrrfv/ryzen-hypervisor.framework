@@ -1,0 +1,71 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Unit tests
+        run: make test
+
+      - name: Kext and tools (x86_64)
+        run: |
+          make kext tools
+          tools/vz-probe/build.sh
+
+      - name: Package
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' kext/Info.plist)
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "tag $GITHUB_REF_NAME does not match kext version $VERSION" >&2; exit 1
+          fi
+          mkdir -p dist/RyzenHV-$VERSION
+          cp -R build/RyzenHV.kext build/rhv-info build/hvf-smoke build/vz-probe LICENSE README.md dist/RyzenHV-$VERSION/
+          cd dist
+          ditto -c -k --keepParent RyzenHV-$VERSION RyzenHV-$VERSION.zip
+          shasum -a 256 RyzenHV-$VERSION.zip > RyzenHV-$VERSION.zip.sha256
+          rm -rf RyzenHV-$VERSION
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.zip
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "RyzenHV $TAG" --generate-notes \
+            --notes "Unsigned kext for OpenCore injection (Kernel > Add). Check the zip against the .sha256 file, or verify its build provenance with: gh attestation verify <zip> --repo $GITHUB_REPOSITORY. Built by GitHub Actions from $GITHUB_SHA."

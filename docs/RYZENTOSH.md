@@ -1,75 +1,83 @@
-# Ryzentosh: preparation, booting, debugging
+# Ryzentosh: preparation, booting and first checks
 
-Target machine: Ryzen 7 5800H, macOS Sequoia, OpenCore.
+This is for an AMD Ryzen running macOS 26 Tahoe, booted by OpenCore. Use a **USB stick with its own EFI** for the first boots.
 
-## 0. Safety net (do this before anything else)
+## 0. Safety net
 
-A bug in a virtualization kext can bring the kernel down at boot.
+A bug in a kernel extension can stop the kernel at boot.
 
-- Save a working copy of `EFI/` to a USB stick.
-- Keep a **second entry** in OpenCore (a second `config.plist` or a profile) **without** RyzenHV.kext.
-- Do not enable `rhv_enable_svm=1` right away. Probe only at first.
+- Keep a copy of the `EFI/` folder from the internal EFI partition on the USB stick.
+- Keep a second OpenCore entry (a second `config.plist`, or a profile) that does **not** load `RyzenHV.kext`.
+- Start with the test EFI on the stick. Move to the internal disk only after the checks in section 4 pass.
+- Have the `-rhv_off` boot-arg ready in the OpenCore menu for the first boots.
 
 ## 1. BIOS
 
-Enable SVM (on laptops it is often called `SVM Mode` and may be hidden in advanced menus).
-If there is no such option, `rhv-info` shows `BIOS disable: YES`, and the kext cannot fix that.
+Enable SVM (AMD-V). On laptops the option is often called `SVM Mode` and can sit in an advanced menu. If there is no such
+option, `rhv-info` reports `disabledByBios=1`, and the kext cannot change that.
 
 ## 2. Building
 
+```bash
+make test         # the pure logic, must pass
+make kext tools   # needs the Xcode command line tools
 ```
-make test           # the pure logic, must pass
-make kext tools     # on the hackintosh itself, needs Xcode / Command Line Tools
+
+## 3. Installing into OpenCore
+
+```bash
+./scripts/install-to-efi.sh <EFI mount point>    # the mounted EFI partition of the test stick
 ```
 
-`kext/Makefile` is best effort. If it fails, send the error or build the kext with an Xcode project.
+The script copies `build/RyzenHV.kext` to `EFI/OC/Kexts/RyzenHV.kext`. An earlier copy is kept beside it as
+`RyzenHV.kext.bak-<timestamp>`, which OpenCore ignores. The script does not edit `config.plist`.
 
-## 3. OpenCore: Kernel → Add
+Add the kext under **Kernel > Add** once:
 
-Copy `build/RyzenHV.kext` to `EFI/OC/Kexts/`. Add an entry to `config.plist`:
-
-| field | value |
+| Field | Value |
 |---|---|
 | Arch | Any |
 | BundlePath | RyzenHV.kext |
 | Comment | RyzenHV |
 | Enabled | true |
 | ExecutablePath | Contents/MacOS/RyzenHV |
-| MinKernel / MaxKernel | empty |
+| MinKernel / MaxKernel | 25.0.0 / empty (kernel 25 is macOS 26) |
 | PlistPath | Contents/Info.plist |
 
-Order: after Lilu and the other kernel kexts. There is no dependency on Lilu at the moment.
+The kext has no dependency on Lilu or any other kext.
 
-## 4. Checking
+## 4. First checks
 
+Boot from the test EFI, then run:
+
+```bash
+rhv-info
+rhv-info log
+sudo rhv-info selftest
+sysctl kern.hv_support
 ```
-./build/rhv-info
-./build/rhv-info log
-```
 
-In the log expect lines like `svm=1 disabledByBios=0 ...`, then `probe only; add boot-arg rhv_enable_svm=1 ...`.
-Everything about logs, counters and the self-test is in `docs/DEBUGGING.md`. If something is wrong, `./scripts/collect-debug.sh`
-gathers a report for analysis.
+`rhv-info` shows the CPU and SVM state. The kext enables SVM on every CPU at start (`rhv_enable_svm=0` turns that off). The log
+should contain a line with `svm=1 disabledByBios=0`, followed by `SVM enabled on N CPUs`. The self-test checks EFER
+and `VM_HSAVE_PA` on every CPU. `kern.hv_support` must print **1**.
 
 How to read the output:
 
-| output | means |
+| Output | Meaning |
 |---|---|
-| `SVM: NOT supported` | the CPU/firmware does not show SVM; check that it is not masked in CPUID |
-| `BIOS disable: YES` | enable SVM in the BIOS |
-| `NPT: [ ]` | without nested paging the project makes no sense (this should not happen on Zen 3) |
-| `usable N < CPUs` | an asymmetric configuration; the kext refuses to enable SVM |
+| `SVM: NOT supported` | the CPU or firmware does not show SVM; check that CPUID does not mask it |
+| `disabledByBios=1` | enable SVM in the BIOS |
+| `NPT` not available | without nested paging the kext cannot run VMs |
+| `SVM is usable on only N of M CPUs, refusing to enable` | not every CPU is online or usable, so the kext enables nothing. `rhv-info hv rescan` retries the late CPUs |
+| `boot-arg -rhv_off present, not starting` in the system log | the emergency switch is set, and the kext did nothing |
 
-## 5. Enabling SVM
+## 5. Ryzentosh specifics
 
-Add the boot-args `rhv_enable_svm=1 rhv_selftest=1` (`Misc → Boot → boot-args`). The log should contain
-`SVM enabled on N CPUs` and `selftest: N of N CPUs ok`; `sudo ./build/rhv-info selftest` gives the same.
-If the system keeps working stably, phase 0 is done. If something breaks after enabling it, add `-rhv_off`.
+CPUID spoofing: the AMD Vanilla patches make macOS believe that an Intel CPU is installed. The kext reads CPUID directly, so
+it sees the real AMD CPU. `rhv-info` should report an AMD family, for example `family=0x19`.
 
-## 6. Ryzentosh specifics
+Sleep and wake: the SVM state is lost in S3, so the kext turns SVM off before sleep and on again after wake. This is not
+verified on hardware yet. After a sleep, check `rhv-info stats` and `sudo rhv-info selftest`.
 
-- **Spoofed CPUID.** The AMD Vanilla patches make the kernel believe an Intel CPU is installed. We read `cpuid` directly
-  in the kext, so we see the real AMD. Still, check in `rhv-info` that it says `CPU: AMD family 0x19 model 0x50`.
-- **Sleep/wake.** SVM state is lost after S3, so the kext turns SVM off before sleep and on again after it.
-  This logic has not been verified on hardware: after sleep look at `rhv-info stats` and `sudo rhv-info selftest`.
-- **Unloading.** `kextunload` calls `disableAll()`, but with an OpenCore-injected kext unloading is usually unavailable. To reset, just reboot.
+Unloading: the kext's stop path calls `disableAll()`, but an OpenCore-loaded kext cannot normally be unloaded. To reset,
+reboot.

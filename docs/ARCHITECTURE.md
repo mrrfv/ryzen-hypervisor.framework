@@ -3,12 +3,15 @@
 ## Layers
 
 ```
- application (QEMU, Docker, ...)
+ application (QEMU, Android Emulator, Docker Desktop, ...)
         │  hv_vm_create, hv_vcpu_run, hv_vmx_vcpu_read_vmcs, ...
         ▼
- ┌─────────────────────────────── front end (replaceable) ─────────────────────┐
- │ B. shim/hv_shim.c        dyld interpose, talks to the kext via IOUserClient │
- │ A. kernel interception   replacing the private traps of the native framework│
+ Hypervisor.framework (unmodified, Apple's)
+        │  xnu hv_set_traps (the provider interface AppleHV uses)
+        ▼
+ ┌─────────────────────────────── front end (kext/Source/HvFrontend.*) ─────────┐
+ │ trap table: VM and vCPU life cycle, register and VMCS cache, memory mapping, │
+ │ run traps, CPUID filter, TPR shadow, entitlement check                       │
  └──────────────────────────────────────┬──────────────────────────────────────┘
                                         ▼
  ┌─────────────────────────────── core (kext) ─────────────────────────────────┐
@@ -17,32 +20,20 @@
  │ memory: hv_vm_map  →  nested page tables (NPT)                              │
  │ SVM primitives: EFER.SVME, VM_HSAVE_PA, VMRUN/VMSAVE/VMLOAD, ASID           │
  └─────────────────────────────────────────────────────────────────────────────┘
+
+ IOUserClient (RyzenHVUserClient.*): diagnostics only, beside the front end
 ```
 
-The main idea: **the core is written once**, the front end can be swapped. That way we do not depend on how
-easy the private kernel interface is to decipher.
+The front end is the only route for VMs. The core knows only VMX-shaped requests and SVM, and it does not depend on the
+framework. The IOUserClient creates no VMs, so the access check happens in one place. The front end is described in
+[NATIVE.md](NATIVE.md).
 
-## Why two front ends
+## VMX to SVM
 
-| | A. kernel interception | B. userland shim |
-|---|---|---|
-| Compatibility | any application unchanged | only what loads our dylib |
-| Hardened runtime / SIP | does not get in the way | gets in the way (SIP/AMFI must be relaxed) |
-| Needs the private kernel ABI | yes, reverse engineering | no |
-| Risk | higher (we patch the kernel) | lower |
-| First result | later | fast |
+Hypervisor.framework's API is VMX-shaped. Clients read and write VMCS fields by their numeric encodings and expect VMX
+exit reasons. The core therefore emulates a VMCS on top of a VMCB.
 
-The plan: B first (to test the core quickly), then A (so that Docker and the rest work as they are).
-For A we need to work out which calls the native framework makes into the kernel: `docs/REVERSING.md`.
-The interception itself is probably done with Lilu-style routing of kernel functions, but that has to be checked
-on the disassembled kernel, not from memory.
-
-## The hardest part: VMX → SVM
-
-The old x86 `Hypervisor.framework` API is VMX-shaped: applications read and write VMCS fields by
-numeric codes and expect VMX exit codes. So the core has to **emulate a VMCS on top of a VMCB**.
-
-What has to be translated (check the codes against the manuals, the ones below are from memory):
+The SVM exit codes are defined in `kext/Source/VMCB.hpp`, and the mapping is in `kext/Source/VmxMap.hpp`:
 
 | Event | VMX exit reason | SVM exit code |
 |---|---|---|
@@ -50,27 +41,46 @@ What has to be translated (check the codes against the manuals, the ones below a
 | CPUID | 10 | 0x72 |
 | HLT | 12 | 0x78 |
 | I/O instruction | 30 | 0x7B |
-| RDMSR / WRMSR | 31 / 32 | 0x7C (one event, told apart by EXITINFO1) |
+| RDMSR / WRMSR | 31 / 32 | 0x7C (one exit, told apart by EXITINFO1) |
 | EPT violation / NPT fault | 48 | 0x400 (NPF) |
+| VMCALL (`0F 01 C1` raises #UD on AMD) | 18 | 0x46 (#UD), recognised by its bytes |
 
-Differences we will stumble over:
+The differences that matter:
 
-- The VMCS lives behind `vmread/vmwrite`, the VMCB is an ordinary structure in memory. The segment attribute formats differ.
-- SVM has no analogue of the VMX preemption timer: the timer has to be done on the host.
-- EPT vs NPT: different entry formats and permission bits, different violation qualification.
-- What to intercept and how (MSR/IO bitmaps, intercept bits in the VMCB) is up to us.
-- The virtual capability MSRs (`hv_vmx_read_capability`) have to be synthesized.
+- The VMCS is reached through `vmread` and `vmwrite`. The VMCB is an ordinary structure in memory, and the segment attribute
+  formats differ.
+- SVM has no VMX preemption timer. The host implements the timer.
+- EPT and NPT have different entry formats, permission bits and violation qualifications.
+- The core chooses the intercepts: the MSR and I/O bitmaps and the VMCB intercept bits.
+- The VMX capability MSRs that `hv_vmx_read_capability` reports are built from what the SVM core supports.
 
-## Decisions for now
+## Decisions
 
-- A kext, not DriverKit: VMRUN and MSRs are needed in ring 0.
-- Loaded through OpenCore (Kernel → Add), unsigned.
-- SVM is enabled only by `boot-arg rhv_enable_svm=1`. By default the kext only reads.
-- The kext ⇄ userland ABI is described in `include/RyzenHVShared.h` and changes only together with a bump of `RHV_ABI_VERSION`.
+- A kext, not DriverKit: VMRUN and the MSRs need ring 0.
+- The kext is loaded through OpenCore (Kernel > Add) and is not signed.
+- SVM is enabled at start unless `rhv_enable_svm=0` is given. `-rhv_off` is the emergency switch.
+- The kext sets `kern.hv_support` itself. No user-space helper runs.
+- The kext-to-userland ABI is in `include/RyzenHVShared.h`. A change to a struct or a selector needs a bump of
+  `RHV_ABI_VERSION` (13 now).
+- Pure logic goes into headers that `make test` builds on the host with ASan and UBSan. Kernel code uses no floating point,
+  no STL, no exceptions or RTTI, and no allocation in the VMRUN path.
+
+## Source layout
+
+```
+kext/Source/            SVM core (SVM.*), VMCS/VMCB translation (Vm.*, VmxMap.hpp, VMCB.hpp), NPT (Npt.hpp),
+                        the front end (HvFrontend.*), the IOUserClient (RyzenHVUserClient.*), the log (Log.*),
+                        the VMRUN stub (SvmRun.S)
+kext/Source/vmm/        guest page-table walker, used for the VMCALL check (GuestMem.hpp)
+include/                RyzenHVShared.h (ABI shared by the kext and the tools), RHVRing.h (the log ring)
+tools/                  rhv-info, hvf-smoke, vz-probe, hv-abi-dump
+scripts/                install-to-efi.sh, check-kext-symbols.sh, gen-vmcs-fields.py
+tests/                  host unit tests, run by make test
+docs/                   this directory; history/ holds the minimal fork's plan and execution log
+```
 
 ## References
 
 - AMD64 Architecture Programmer's Manual, Vol. 2, chapter 15 (Secure Virtual Machine)
-- Intel SDM, Vol. 3, chapters 23-28 (VMX): to know exactly what is being emulated
-- bhyve, `sys/amd64/vmm/amd/` (BSD): a working SVM back end, can be read and ported with the copyright kept
-- Linux KVM, `arch/x86/kvm/svm/` (GPL): read only
+- Intel SDM, Vol. 3, chapters 23 to 28 (VMX): the behaviour that is emulated
+- Linux KVM, `arch/x86/kvm/svm/` (GPL): read as a reference only, not copied

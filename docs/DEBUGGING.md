@@ -1,124 +1,115 @@
 # Debugging
 
-Kernel code is hard to debug: a bug means a panic or a hang, not a nice stack trace. So the project has logs, counters,
-an emergency switch and a self-test built in from the start. This page is about how to use them.
-
-## Boot-args
-
-Set them in `Misc → Boot → boot-args` in the OpenCore `config.plist` (or through `nvram`).
-
-| boot-arg | meaning |
-|---|---|
-| `-rhv_off` | **emergency switch.** The kext loads but does nothing. The first thing to try if something broke after the kext. |
-| `rhv_enable_svm=1` | enable SVM on all cores. Without it the kext only reads. |
-| `rhv_selftest=1` | after enabling (and after wake) check EFER and `VM_HSAVE_PA` on every core |
-| `rhv_loglevel=N` | kernel ring log level, 0..5 (none, error, warn, info, debug, trace). Default 3 |
-| `rhv_iolog=N` | up to which level to duplicate into the system log (IOLog). Default 3 |
-| `rhv_stage=N` | **finding the step at which boot crashes**, see below. Without the flag all steps run |
-| `rhv_slow=N` | wait N seconds (at most 10) after announcing each step, to read the screen |
-
-### OpenCore prints `Prelinked injection RyzenHV.kext - Invalid Parameter`
-
-The kext is not injected and will not get into the system, so there will not be a single `RyzenHV` line in the macOS log.
-The OpenCore log is in the root of the EFI partition (`opencore-YYYY-MM-DD-HHMMSS.txt`, enabled with `Misc → Debug → Target`).
-The most common cause: the kext imports a symbol that does not exist in the kernel (an API written from memory).
-`make kext` now checks this itself (`scripts/check-kext-symbols.sh`, compared against the running kernel);
-run it separately after a macOS update: `./scripts/check-kext-symbols.sh build/RyzenHV.kext`.
-Confirmed in practice: `ml_get_max_cpus` does not exist in the Sequoia kernel, and OpenCore rejected the kext because of it.
-
-### If the machine reboots right after booting
-
-First add `-v keepsyms=1 debug=0x100`: without `debug=0x100` the kernel reboots right after the panic and
-the text has no time to appear. Then go step by step, one step further on every boot, and look at the
-**last `RyzenHV: [stage N]` line on the screen** (it is printed BEFORE the step runs):
-
-| `rhv_stage` | what runs |
-|---|---|
-| `0` | the kext only announces `start() reached` and refuses to start. If it already crashes here, the cause is not our code but the loading of the kext through OpenCore itself |
-| `1` | + `IOService::start`, the ring log |
-| `2` | + `CPUID` on every core (MSRs are not read) |
-| `3` | + reading `VM_CR` and `EFER` on every core, i.e. the full read-only probe |
-| `4` | + sleep notifications and `registerService` (`rhv-info` works from this step on) |
-| `5` | + enabling SVM by `rhv_enable_svm=1` (the default behavior) |
-
-Example: `rhv_stage=2 rhv_slow=3 -v debug=0x100`. After a boot without a crash read
-`log show --last 5m --predicate 'eventMessage CONTAINS "RyzenHV"'`.
-
-For the kernel itself, when debugging, people usually add `-v` (verbose boot) and `keepsyms=1` (symbols in panics).
-`debug=0x100` is also common, so that the system does not reboot right after a panic and the screen can be
-photographed. Check the exact value of the flags for your macOS version.
-
-## Logs
-
-The kext writes to **its own 64 KiB ring buffer** (it can be read without `log show` and it is not lost if
-the system log overflows) and duplicates the important lines into the system log.
-
-```
-./build/rhv-info log          # the whole buffer
-./build/rhv-info log -f       # read continuously (like tail -f)
-sudo ./build/rhv-info level 5 # turn trace on the fly, no reboot
-log show --last boot --predicate 'eventMessage CONTAINS "RyzenHV"'
-```
-
-Line format:
-
-```
-[   12.345678] I cpu3 SVM enabled on 16 CPUs
- ^ seconds      ^ level (E W I D T)   ^ number of the core that made the call
-```
-
-If the buffer overflowed before you read it, `log` prints how many bytes were lost.
-
-### Rules for the kext code
-
-- In `mp_rendezvous` and any context with interrupts disabled **do not log**. Put results into arrays and print afterwards.
-- Before an operation that can bring the kernel down, use `RHV_SYNC(...)`: the line goes straight to IOLog.
-  The last such line before a panic shows where it failed (see `enableAll()`).
-- `RHV_ASSERT(cond)` does not panic: it writes an error to the log and increments the `assertFailures` counter.
-
-## Counters
-
-```
-./build/rhv-info stats
-```
-
-They answer "did this code run at all?": `probeRuns`, `enableCalls`, `enableFailures`,
-`sleepEvents`/`wakeEvents`, `clientCalls`, `assertFailures`, `selftestCpusOk`, and for VMs `vmCreates`, `vmRuns`,
-`vmExits` (all exits, including host interrupts) and `vmInvalidExits` (VMRUN rejected the VMCB). See also `docs/PHASE1.md`.
-
-## SVM self-test
-
-```
-# boot-args: rhv_enable_svm=1
-sudo ./build/rhv-info selftest
-./build/rhv-info log | tail
-```
-
-For every core it reads `EFER` and `VM_HSAVE_PA` and compares them with what we wrote. An example of a good result:
-`selftest: 16 of 16 CPUs ok`. Any mismatch is printed as `selftest cpu N: MISMATCH ...`.
-
-## Sleep and wake
-
-SVM is turned off before sleep (`sleep: turning SVM off`) and turned on again after wake
-(`wake: SVM re-enabled on N CPUs`). To check: put the machine to sleep, wake it, then `rhv-info stats`
-(`sleepEvents` and `wakeEvents` must grow) and `sudo rhv-info selftest`.
-
-If sleep does not work at all on a Ryzentosh laptop regardless of this kext, fix that first, it is a separate topic.
+A bug in kernel code shows up as a panic or a hang, with no stack trace to step through. The kext therefore has its own log, counters, a self-test
+and an emergency switch. This page explains how to use them. The boot-args are listed in the [README](../README.md#boot-args).
 
 ## If booting is broken
 
-1. Boot from the fallback EFI (without the kext), or add the boot-arg `-rhv_off` in the OpenCore menu.
-2. After booting: `./scripts/collect-debug.sh`. The script collects the CPU, boot-args, the RyzenHV logs and the last panic into one file.
-3. If you did not manage to see the panic: add `-v keepsyms=1 debug=0x100`, repeat, photograph the screen.
-4. Send the script's file and the photo of the panic; we start from the last `RHV_SYNC` line in the log.
+1. Boot the fallback EFI (without the kext), or add `-rhv_off` to the boot-args in the OpenCore menu.
+2. After booting, run `./tools/hv-abi-dump/hv-abi-dump.sh`. It is read-only and writes a tarball into your home directory.
+   It collects the system state, the kext's `rhv-info` output and log, and the last kernel panic.
+3. If the panic was not visible, add `-v keepsyms=1 debug=0x100` to the boot-args, boot again, and photograph the screen.
+   Without `debug=0x100` the kernel reboots right after a panic, and the text has no time to appear.
+4. Send the tarball and the photo. The last log lines before the panic show where it failed.
+
+### OpenCore prints `Prelinked injection RyzenHV.kext - Invalid Parameter`
+
+The kext was not injected, so the macOS log has no `RyzenHV` line either. The OpenCore log is written to the root of the EFI
+partition as `opencore-YYYY-MM-DD-HHMMSS.txt` (enable it with `Misc > Debug > Target`). The usual cause is a kext that imports
+a symbol the kernel does not export. `scripts/check-kext-symbols.sh` compares the kext's imports with the running kernel:
+
+```bash
+./scripts/check-kext-symbols.sh build/RyzenHV.kext
+```
+
+Run it again after every macOS update. It has caught one such symbol before: `ml_get_max_cpus` does not exist in the
+Sequoia kernel, and OpenCore rejected the kext because of it.
+
+### The machine reboots right after booting
+
+Add `-v keepsyms=1 debug=0x100` to the boot-args. Read the panic text on the screen, or look in the log after the next boot:
+
+```bash
+log show --last boot --predicate 'eventMessage CONTAINS "RyzenHV"'
+```
+
+Boot the fallback EFI without the kext if the boot keeps failing. Keep the test EFI on a USB stick.
+
+## Logs
+
+The kext writes to its own 64 KiB ring buffer. The buffer can be read without `log show`, and it is not lost when the system
+log overflows. The important lines are also copied to the system log.
+
+```bash
+rhv-info log          # the whole buffer
+rhv-info log -f       # follow it, like tail -f
+sudo rhv-info level 5 # change the level without a reboot
+```
+
+Each line has this form:
+
+```
+[   12.345678] I cpu3 SVM enabled on 16 CPUs
+ ^ seconds      ^ level (E W I D T)   ^ number of the CPU that made the call
+```
+
+If the ring wrapped before the buffer was read, `rhv-info log` prints how many bytes were lost.
+
+### Rules for kext code
+
+- Do not log inside `mp_rendezvous` or any other context with interrupts disabled. Store the results in arrays and print them
+  afterwards.
+- Before an operation that can bring the kernel down, use `RHV_SYNC(...)`. The line goes straight to IOLog, so the last such
+  line before a panic shows where it failed.
+- `RHV_ASSERT(cond)` does not panic. It writes an error to the log and increments the `assertFailures` counter.
+
+## Counters
+
+```bash
+rhv-info stats
+```
+
+The counters show whether a code path ran at all. The ones to watch are `enableCpusOk`, `enableFailures`, `sleepEvents`,
+`wakeEvents`, `assertFailures`, `vmCreates`, `vmRuns`, `vmExits` (every exit, including host interrupts),
+`vmInvalidExits` (VMRUN rejected the VMCB) and `vmFpuMismatches` (must stay 0).
+
+## SVM self-test
+
+```bash
+sudo rhv-info selftest
+rhv-info log | tail
+```
+
+For every CPU the self-test reads `EFER` and `VM_HSAVE_PA` and compares them with what was written. A good result is
+`selftest: N of N CPUs ok`. A mismatch is logged as `selftest cpu N: MISMATCH ...`.
+
+## Sleep and wake
+
+SVM is turned off before sleep (`sleep: turning SVM off`) and on again after wake (`wake: SVM re-enabled on N CPUs`).
+To check, put the Mac to sleep and wake it, then run `rhv-info stats` (`sleepEvents` and `wakeEvents` must have grown) and
+`sudo rhv-info selftest`. This has not been verified on hardware yet.
+
+## rhv-info reference
+
+| Command | Purpose |
+|---|---|
+| `rhv-info` or `rhv-info info` | CPU and SVM state |
+| `rhv-info log [-f]` | kernel log ring, `-f` follows it |
+| `rhv-info stats` | event counters |
+| `rhv-info level <0-5>` | log level, without a reboot (root) |
+| `rhv-info selftest` | EFER and VM_HSAVE_PA on every CPU (root) |
+| `rhv-info hv [status]` | front end state |
+| `rhv-info hv tpr 0\|1` | TPR shadow for the VMs created afterwards (root) |
+| `rhv-info hv rescan` | bring up CPUs that came online after start (root) |
+
+Users other than root can run the read-only commands. With `rhv_allow_users=1` the local console user can run the others.
 
 ## Fast iteration
 
-```
-make kext tools DEBUG=1        # -O0 -g, debug log level by default
-./scripts/install-to-efi.sh /Volumes/EFI
-# reboot
+```bash
+make kext tools
+./scripts/install-to-efi.sh <EFI mount point>
+# reboot from the test EFI
 ```
 
-`DEBUG=1` builds only the kext (`kext/Makefile`). For kernel development with minimal risk keep
-`rhv_enable_svm` off until the probe looks right.
+Keep the test EFI on a USB stick and a fallback entry ready.

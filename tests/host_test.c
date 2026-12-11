@@ -114,18 +114,16 @@ int main(void)
 
     /* Struct layouts are part of the kext/userland ABI. */
     CHECK(sizeof(RHVInfo) == 14 * sizeof(uint32_t));
-    CHECK(sizeof(RHVStats) == 25 * sizeof(uint64_t));
+    CHECK(sizeof(RHVStats) == 17 * sizeof(uint64_t));
     CHECK(sizeof(RHVRegs) == 18 * sizeof(uint64_t));
     CHECK(sizeof(RHVExit) == 48);
     CHECK(sizeof(RHVLogChunk) == RHV_LOG_CHUNK_SIZE);
-    CHECK(kRHVMethodCount == 24);   /* 24th selector (HvControl) appended, ABI stays 11 */
-    CHECK(kRHVMethodVmMsr == 18 && kRHVMethodVmKick == 19);
-    CHECK(kRHVMethodVmRunEx == 20 && kRHVMethodVmcsReadMany == 21 && kRHVMethodVmJoin == 22);
-    CHECK(sizeof(RHVRunIn) == 1688 && sizeof(RHVRunOut) == 8 + 48 + sizeof(RHVRegs) + 55 * 8 && sizeof(RHVReadMany) == 196 && sizeof(RHVReadManyOut) == 384);
-    CHECK(kRHVMethodVmGetFpu == 16 && kRHVMethodVmSetFpu == 17);
-    CHECK(kRHVMethodVmcsRead == 14 && kRHVMethodVmcsWrite == 15);
-    CHECK(kRHVMethodVmMap == 11 && kRHVMethodVmUnmap == 12 && kRHVMethodVmProtect == 13);
-    CHECK(RHV_ABI_VERSION == 11);
+    CHECK(kRHVMethodCount == 6);    /* diagnostics only since ABI 12: VMs are created through Hypervisor.framework alone */
+    CHECK(kRHVMethodGetInfo == 0 && kRHVMethodHvControl == 5);
+    CHECK(kRHVHvGet == 0 && kRHVHvTpr == 1 && kRHVHvSvmRescan == 2);    /* HvControl sub-ops, dense since ABI 13 */
+    CHECK(kRHVHvStateRegistered == 1 && kRHVHvStateTpr == 2);
+    CHECK(sizeof(RHVRunIn) == 1688 && sizeof(RHVRunOut) == 8 + 48 + sizeof(RHVRegs) + 55 * 8);
+    CHECK(RHV_ABI_VERSION == 13);
     CHECK(sizeof(RHVFpuState) == 16 + RHV_FPU_AREA_MAX);
 
     /* NPF decoding: write to a present (read-only) page; fetch from a not-present page; walk fault. */

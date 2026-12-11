@@ -4,7 +4,7 @@
 # backup of whatever was there. Does NOT edit config.plist.
 #
 #   1. mount your EFI partition (MountEFI, or: diskutil list; sudo diskutil mount diskXsY)
-#   2. ./scripts/install-to-efi.sh /Volumes/EFI
+#   2. ./scripts/install-to-efi.sh <EFI mount point>
 #   3. first time only: add the Kernel -> Add entry from docs/RYZENTOSH.md
 #   4. reboot
 
@@ -15,7 +15,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 KEXT="$HERE/../build/RyzenHV.kext"
 
 if [ -z "$EFI" ]; then
-    echo "usage: $0 <mounted EFI volume, e.g. /Volumes/EFI>" >&2
+    echo "usage: $0 <mounted EFI volume>" >&2
     exit 2
 fi
 if [ ! -d "$EFI/EFI/OC" ]; then
