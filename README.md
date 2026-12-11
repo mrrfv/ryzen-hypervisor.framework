@@ -25,8 +25,8 @@ Tested on 2026-12-11 with macOS 26.7.3 (Tahoe), a Ryzen 5 3600 and OpenCore.
 | Podman 5.8 | works | `podman machine` with the applehv provider |
 | Android Emulator 37.3 | works | API 35 x86_64 image |
 | Virtualization.framework | works | a Linux guest boots (`tools/vz-probe`) |
-| UTM | untested | needs a GUI session. Its QEMU and Apple backends use the same paths as the Android Emulator and Virtualization.framework |
-| VirtualBox | not supported | uses its own kernel driver, not Hypervisor.framework |
+| UTM | works | Windows 98 guest on the QEMU backend |
+| VirtualBox | not tested | it does not use Hypervisor.framework: it loads its own kernel driver that runs AMD-V directly, which may conflict with RyzenHV owning SVM |
 | Parallels Desktop, Docker Desktop HyperKit engine | not supported | both check the host CPU vendor themselves, and only patching the application could get past that |
 
 ## What changed from the original
