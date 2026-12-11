@@ -92,7 +92,7 @@ Set them in `Misc > Boot > boot-args`. Each default applies when the boot-arg is
 | `rhv_enable_svm=0` | on | do not enable SVM; the kext only reads the CPUs |
 | `rhv_hv=0` | on | do not register as the hypervisor provider; AppleHV keeps its place |
 | `rhv_tpr_shadow=0` | on | do not offer the TPR shadow to clients |
-| `rhv_entitlement=0\|1\|2` | 1 | entitlement check: 0 none, 1 log only, 2 refuse callers without `com.apple.security.hypervisor` or `com.apple.vm.hypervisor` |
+| `rhv_entitlement=0\|1\|2` | 2 | entitlement check: 0 none, 1 log only, 2 refuse callers without `com.apple.security.hypervisor` or `com.apple.vm.hypervisor` |
 | `rhv_loglevel=N` | 3 | kernel log level, 0 (none) to 5 (trace) |
 | `rhv_allow_users=1` | off | lets the local console user run the diagnostics that change state (otherwise root only) |
 

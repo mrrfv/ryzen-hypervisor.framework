@@ -26,11 +26,12 @@ Every client is checked the same way. `vm_create` reads the caller's entitlement
 | `rhv_entitlement` | Behaviour |
 |---|---|
 | `0` | no check |
-| `1` (default) | log only: the log says which entitlement the caller holds (`com.apple.security.hypervisor`, the legacy `com.apple.vm.hypervisor`, or none) |
-| `2` | enforce: a caller with neither entitlement is refused with `HV_DENIED` |
+| `1` | log only: the log says which entitlement the caller holds (`com.apple.security.hypervisor`, the legacy `com.apple.vm.hypervisor`, or none) |
+| `2` (default) | enforce: a caller with neither entitlement is refused with `HV_DENIED` |
 
-The default only logs. Enforcement is the next step, once the log shows which entitlements the real clients carry, including
-the Virtualization.framework XPC service. Under the default, any local process can create a VM.
+The default enforces, like Apple's driver. The tested clients all hold `com.apple.security.hypervisor`: UTM's QEMU helper,
+the Android Emulator and Apple's Virtualization.framework VM service, which Docker Desktop and Podman go through. A self-built
+tool needs that entitlement in its code signature (an ad-hoc signature is enough, see `tools/hvf-smoke`).
 
 ## CPUID
 

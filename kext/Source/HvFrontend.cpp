@@ -134,9 +134,9 @@ volatile SInt32 gLiveVms = 0;
  * a Windows boot. On by default; the boot-arg rhv_tpr_shadow=0 or `rhv-info hv tpr 0` turns it off for the VMs created from then on. */
 volatile int gTprShadow = 1;
 
-/* The entitlement check in tVmCreate, like AppleHV's: 0 no check, 1 log which entitlement the caller has (default), 2 refuse callers that have
+/* The entitlement check in tVmCreate, like AppleHV's: 0 no check, 1 log which entitlement the caller has, 2 (default) refuse callers that have
  * neither com.apple.security.hypervisor nor the legacy com.apple.vm.hypervisor. Set from the boot-arg rhv_entitlement in start(). */
-volatile uint32_t gEntPolicy = 1;
+volatile uint32_t gEntPolicy = 2;
 volatile SInt32 gEntLoggedPid = -1;          /* the pid whose entitlement was logged last: one line per change of client */
 
 volatile int *gSupportPtr = nullptr;                 /* the kernel's hv_support_available once located and written */
@@ -1246,9 +1246,9 @@ void start(io_github_mrrfv_RyzenHV *service)
     uint32_t tprArg = 1;
     if (PE_parse_boot_argn("rhv_tpr_shadow", &tprArg, sizeof(tprArg)))
         gTprShadow = tprArg ? 1 : 0;
-    uint32_t policy = 1;                             /* log only unless the boot-arg says otherwise */
+    uint32_t policy = 2;                             /* enforce, as AppleHV does, unless the boot-arg says otherwise */
     if (PE_parse_boot_argn("rhv_entitlement", &policy, sizeof(policy)))
-        gEntPolicy = policy > 2 ? 1 : policy;
+        gEntPolicy = policy > 2 ? 2 : policy;
     uint32_t reg = 1;                                /* registers by default: installing the kext is the opt-in; rhv_hv=0 keeps it out */
     PE_parse_boot_argn("rhv_hv", &reg, sizeof(reg));
     if (reg == 0)

@@ -9,7 +9,7 @@
 
 #define super IOService
 
-#define RHV_VERSION "0.8.2-minimal"
+#define RHV_VERSION "0.8.3-minimal"
 
 OSDefineMetaClassAndStructors(io_github_mrrfv_RyzenHV, IOService)
 
