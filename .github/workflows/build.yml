@@ -6,16 +6,25 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing v* tag to build and release (leave empty for a test build of the branch)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+env:
+  RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.RELEASE_TAG || github.sha }}
           persist-credentials: false
 
       - name: Unit tests
@@ -29,8 +38,8 @@ jobs:
       - name: Package
         run: |
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' kext/Info.plist)
-          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
-            echo "tag $GITHUB_REF_NAME does not match kext version $VERSION" >&2; exit 1
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "v$VERSION" ]]; then
+            echo "tag $RELEASE_TAG does not match kext version $VERSION" >&2; exit 1
           fi
           mkdir -p dist/RyzenHV-$VERSION
           cp -R build/RyzenHV.kext build/rhv-info build/hvf-smoke build/vz-probe LICENSE README.md dist/RyzenHV-$VERSION/
@@ -45,7 +54,7 @@ jobs:
           path: dist/
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && startsWith(inputs.tag, 'v'))
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -65,7 +74,8 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.RELEASE_TAG }}
         run: |
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "RyzenHV $TAG" --generate-notes \
-            --notes "Unsigned kext for OpenCore injection (Kernel > Add). Check the zip against the .sha256 file, or verify its build provenance with: gh attestation verify <zip> --repo $GITHUB_REPOSITORY. Built by GitHub Actions from $GITHUB_SHA."
+          SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "RyzenHV $TAG" --verify-tag --generate-notes \
+            --notes "Unsigned kext for OpenCore injection (Kernel > Add). Check the zip against the .sha256 file, or verify its build provenance with: gh attestation verify <zip> --repo $GITHUB_REPOSITORY. Built by GitHub Actions from $SHA."
