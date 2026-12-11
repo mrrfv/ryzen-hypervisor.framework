@@ -60,11 +60,11 @@ Added or changed:
 
 ## Install
 
-There is no installer. The kext is copied by hand into the EFI partition.
+Just install the kext into the EFI partition.
 
-1. Build (see Building below).
-2. Mount the EFI partition of a test USB stick and run `./scripts/install-to-efi.sh <EFI mount point>`. The script puts the kext
-   into `EFI/OC/Kexts`, moves any older copy aside, and does not edit `config.plist`.
+1. Build (see Building below) or download a pre-built version from [Releases](https://github.com/mrrfv/ryzen-hypervisor.framework/releases).
+2. Copy the script into `EFI/OC/Kexts` manually or using `./scripts/install-to-efi.sh <EFI mount point>`. The script puts the kext
+   into `EFI/OC/Kexts` and moves any older copy aside, but does not edit `config.plist`.
 3. Add the kext once under Kernel > Add:
 
    | Field | Value |
@@ -78,11 +78,9 @@ There is no installer. The kext is copied by hand into the EFI partition.
    | Enabled | true |
    | Comment | RyzenHV |
 
-4. Boot from the test stick and run `rhv-info`. The first-boot checks are in [docs/RYZENTOSH.md](docs/RYZENTOSH.md).
+4. Boot and run `rhv-info`. The first-boot checks are in [docs/RYZENTOSH.md](docs/RYZENTOSH.md).
 
-Installing the kext is the opt-in, so no boot-args are needed.
-
-## Boot-args
+## Boot-args (optional)
 
 Set them in `Misc > Boot > boot-args`. Each default applies when the boot-arg is absent.
 
